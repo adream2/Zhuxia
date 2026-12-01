@@ -15,6 +15,7 @@ pub mod hotkeys;
 pub mod model;
 pub mod panel;
 pub mod paste;
+pub mod portable;
 pub mod rules;
 pub mod sound;
 pub mod source;

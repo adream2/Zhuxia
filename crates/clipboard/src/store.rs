@@ -386,9 +386,48 @@ impl Store {
             .unwrap_or(false)
     }
 
+    /// 原始格式快照落盘（DPAPI 加密，按内容哈希命名）。
+    ///
+    /// 和图片附件同一个目录、同一套加密，只是扩展名是 `.raw`——GC 逻辑复用，
+    /// 换机导出也走同一条读附件通路。
+    pub fn save_raw_blob(&self, plain: &[u8]) -> Option<String> {
+        let dir = if crate::cfg().persistent { &self.attach } else { &self.session_attach };
+        let _ = std::fs::create_dir_all(dir);
+        let name = format!("{:016x}.raw", rules::bytes_hash(plain));
+        let path = dir.join(&name);
+        if !path.exists() {
+            let sealed = secure::protect(plain)?;
+            if !write_atomic(&path, &sealed) {
+                return None;
+            }
+        }
+        Some(path.to_string_lossy().to_string())
+    }
+
     /// 把一条采集结果落库（去重/合并在这里完成）。
     /// 返回 `None` 表示按策略丢弃（例如没有附件可存的图片）。
-    pub fn add(&mut self, mut entry: Entry) -> Option<i64> {
+    pub fn add(&mut self, entry: Entry) -> Option<i64> {
+        let r = self.add_inner(entry);
+        self.save();
+        r
+    }
+
+    /// 批量入库，**只落一次盘**。
+    ///
+    /// 导入备份时一条一条走 `add` 会把整份历史重复加密写盘几百上千次——
+    /// 2000 条的备份能拖到一分钟以上。这里的去重/合并逻辑和 `add` 完全一样，
+    /// 只是把 `save()` 提到循环外面。
+    pub fn add_many(&mut self, entries: Vec<Entry>) -> (usize, usize) {
+        let mut ok = 0usize;
+        let mut skipped = 0usize;
+        for e in entries {
+            if self.add_inner(e).is_some() { ok += 1 } else { skipped += 1; }
+        }
+        self.save();
+        (ok, skipped)
+    }
+
+    fn add_inner(&mut self, mut entry: Entry) -> Option<i64> {
         let settings = crate::cfg();
         let persistent = settings.persistent;
 
@@ -422,33 +461,52 @@ impl Store {
                 }
             }
             if let Some(i) = found {
-                let list = if persistent { &mut self.entries } else { &mut self.session };
-                let old = &mut list[i];
-                // 纯文本再次复制时，保留原有的富文本格式（上游 preserve_rich_format）。
-                if entry.kind != Kind::RichText && old.kind == Kind::RichText {
-                    entry.kind = old.kind;
-                    entry.html = old.html.clone();
-                }
-                let id = old.id;
-                old.content = entry.content;
-                old.kind = entry.kind;
-                old.html = entry.html;
-                old.source_app = entry.source_app;
-                old.source_path = entry.source_path;
-                old.preview = entry.preview;
-                old.sort_at = entry.sort_at;
-                old.use_count = old.use_count.saturating_add(1);
-                old.ext = entry.ext;
-                for t in &entry.tags {
-                    if !old.tags.iter().any(|x| x == t) {
-                        old.tags.push(t.clone());
+                // 被顶掉的那份原始格式包：等这里放开对 entries 的借用之后再去 GC
+                // （gc_paths 要 look 整张表，不能和 &mut list 同时活着）。
+                let (id, stale_raw): (i64, Option<String>) = {
+                    let list = if persistent { &mut self.entries } else { &mut self.session };
+                    let old = &mut list[i];
+                    // 纯文本再次复制时，保留原有的富文本格式（上游 preserve_rich_format）。
+                    if entry.kind != Kind::RichText && old.kind == Kind::RichText {
+                        entry.kind = old.kind;
+                        entry.html = old.html.clone();
                     }
+                    let id = old.id;
+                    old.content = entry.content;
+                    old.kind = entry.kind;
+                    old.html = entry.html;
+                    old.source_app = entry.source_app;
+                    old.source_path = entry.source_path;
+                    old.preview = entry.preview;
+                    old.sort_at = entry.sort_at;
+                    old.use_count = old.use_count.saturating_add(1);
+                    old.ext = entry.ext;
+                    // 同一条内容再复制一次，原始格式可能已经变了（换了来源程序）。
+                    // 旧的那份如果没人再引用，下面立刻回收——不回收的话，同一个内容
+                    // 从不同程序复制几次就会在盘上堆几个孤儿 .raw。
+                    let stale = match (&old.raw, &entry.raw) {
+                        (Some(prev), Some(next)) if prev != next => Some(prev.clone()),
+                        (None, Some(_)) => None,
+                        _ => None,
+                    };
+                    if entry.raw.is_some() {
+                        old.raw = entry.raw;
+                    }
+                    for t in &entry.tags {
+                        if !old.tags.iter().any(|x| x == t) {
+                            old.tags.push(t.clone());
+                        }
+                    }
+                    let updated = old.clone();
+                    if persistent {
+                        self.hash_index.insert(updated.hash, id);
+                    }
+                    let _ = updated;
+                    (id, stale)
+                };
+                if let Some(p) = stale_raw {
+                    self.gc_paths(&[p]);
                 }
-                let updated = old.clone();
-                if persistent {
-                    self.hash_index.insert(updated.hash, id);
-                }
-                self.save();
                 return Some(id);
             }
         }
@@ -477,7 +535,6 @@ impl Store {
             }
         }
         self.enforce_limit();
-        self.save();
         Some(id)
     }
 
@@ -526,6 +583,9 @@ impl Store {
                 if e.is_external() {
                     removed_files.push(e.content.clone());
                 }
+                if let Some(raw) = e.raw.clone() {
+                    removed_files.push(raw);
+                }
                 false
             } else {
                 true
@@ -541,10 +601,11 @@ impl Store {
         for f in files {
             let name = Path::new(f).file_name().map(|n| n.to_string_lossy().to_string());
             let Some(name) = name else { continue };
-            let still = self
-                .entries
-                .iter()
-                .any(|e| e.content.contains(&name) || e.html.as_deref().unwrap_or("").contains(&name));
+            let still = self.entries.iter().any(|e| {
+                e.content.contains(&name)
+                    || e.html.as_deref().unwrap_or("").contains(&name)
+                    || e.raw.as_deref().is_some_and(|r| r.contains(&name))
+            });
             if !still {
                 let _ = std::fs::remove_file(f);
             }
@@ -744,6 +805,41 @@ impl Store {
         self.save();
     }
 
+    /// 批量删除（面板「清除」用）：返回真正删掉的条数。
+    ///
+    /// 只负责删，不判断"该不该删"——范围由面板按当前分组算好（密钥/收藏不在其中），
+    /// 这样内存里那份列表和真正删掉的必然是同一批 id，不会因为两处过滤逻辑跑偏。
+    pub fn delete_many(&mut self, ids: &[i64]) -> usize {
+        if ids.is_empty() {
+            return 0;
+        }
+        let set: std::collections::HashSet<i64> = ids.iter().copied().collect();
+        let mut files = Vec::new();
+        let before = self.entries.len();
+        self.entries.retain(|e| {
+            if set.contains(&e.id) {
+                if e.is_external() {
+                    files.push(e.content.clone());
+                }
+                if let Some(raw) = e.raw.clone() {
+                    files.push(raw);
+                }
+                false
+            } else {
+                true
+            }
+        });
+        let mut removed = before - self.entries.len();
+        // 不持久化模式下 active() 是 session，别只删 entries 那半边。
+        let before_session = self.session.len();
+        self.session.retain(|e| !set.contains(&e.id));
+        removed += before_session - self.session.len();
+        self.rebuild_index();
+        self.gc_paths(&files);
+        self.save();
+        removed
+    }
+
     pub fn clear(&mut self, keep_pinned: bool) {
         let mut files = Vec::new();
         self.entries.retain(|e| {
@@ -752,6 +848,9 @@ impl Store {
             }
             if e.is_external() {
                 files.push(e.content.clone());
+            }
+            if let Some(raw) = e.raw.clone() {
+                files.push(raw);
             }
             false
         });
@@ -785,6 +884,9 @@ impl Store {
             }
             e.content = content.to_string();
             e.html = None;
+            // 正文被改过，原来的原始格式（Excel 区域 / RTF）和正文对不上了：
+            // 留着会在粘贴时把旧内容塞回目标程序。旧的 .raw 交给 GC 收。
+            e.raw = None;
             e.hash = rules::text_hash(content);
             e.preview = rules::build_preview(e.kind, content, None);
         }
@@ -942,6 +1044,52 @@ mod tests {
             hash: rules::text_hash(content),
             ..Default::default()
         }
+    }
+
+    /// 原始格式包跟着记录走：删记录要回收，重复复制要换成新的那份。
+    #[test]
+    fn raw_blob_follows_its_entry() {
+        let mut st = temp_store("rawblob");
+        let blob = b"ZXRF-raw-blob-for-test";
+        let path = st.save_raw_blob(blob).expect("存原始格式包");
+        assert!(Path::new(&path).exists());
+        assert_eq!(Store::read_attachment(&path).as_deref(), Some(&blob[..]), "读回来要解密成原文");
+
+        let mut e = entry(Kind::Text, "带格式的一条", "Excel");
+        e.raw = Some(path.clone());
+        let id = st.add(e).unwrap();
+        assert_eq!(st.get(id).unwrap().raw.as_deref(), Some(path.as_str()));
+
+        // 再复制一次同样的内容（换了来源程序、格式也变了）：raw 换成新的那份
+        let blob2 = b"ZXRF-newer";
+        let path2 = st.save_raw_blob(blob2).expect("存新的");
+        let mut again = entry(Kind::Text, "带格式的一条", "Word");
+        again.raw = Some(path2.clone());
+        st.add(again).unwrap();
+        assert_eq!(st.get(id).unwrap().raw.as_deref(), Some(path2.as_str()), "合并时新格式覆盖旧的");
+
+        st.delete(id);
+        assert!(!Path::new(&path2).exists(), "删记录要顺手回收 .raw");
+    }
+
+    /// 面板「清除」走的是批量删除：只认传来的 id，不自己判断收藏/密钥
+    /// （范围由面板按当前分组算），顺手把被删记录的 .raw 收掉。
+    #[test]
+    fn delete_many_takes_exactly_the_given_ids() {
+        let mut st = temp_store("deletemany");
+        let keep = st.add(entry(Kind::Text, "keep-me", "t")).unwrap();
+        let drop1 = st.add(entry(Kind::Text, "drop-1", "t")).unwrap();
+        let raw = st.save_raw_blob(b"ZXRF-x").expect("原始格式包");
+        let mut e = entry(Kind::Text, "drop-2", "t");
+        e.raw = Some(raw.clone());
+        let drop2 = st.add(e).unwrap();
+
+        assert_eq!(st.delete_many(&[drop1, drop2]), 2);
+        let left = st.list(&Query::default());
+        assert_eq!(left.len(), 1, "只删给定的两条");
+        assert_eq!(left[0].id, keep);
+        assert!(!Path::new(&raw).exists(), "被删记录的 .raw 要回收");
+        assert_eq!(st.delete_many(&[]), 0, "空列表是 no-op");
     }
 
     // 历史文件是整份重写 + 整份 DPAPI 加密（实测 10MB 要约 576ms），所以超大记录

@@ -58,6 +58,7 @@ pub(crate) fn clip_view() -> Value {
         "enabled": c.enabled,
         "captureFiles": c.capture_files,
         "captureRichText": c.capture_rich_text,
+        "keepFormats": c.keep_formats,
         "recordImages": c.record_images,
         "dedupe": c.dedupe,
         "persistent": c.persistent,

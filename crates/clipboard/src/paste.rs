@@ -59,11 +59,25 @@ fn mark_pasted() {
 
 // ---------------------------------------------------------------- 写剪贴板
 
+/// 取出这条记录的原始格式快照（Excel 区域 / Word RTF / 私有格式…）。
+///
+/// 附件是 DPAPI 密文，先解密到内存再解包；解不出来就当没有，绝不因此让粘贴失败。
+fn load_raw(entry: &Entry) -> Vec<win_clip::RawFmt> {
+    entry
+        .raw
+        .as_deref()
+        .and_then(store::Store::read_attachment)
+        .map(|b| win_clip::decode_formats(&b))
+        .unwrap_or_default()
+}
+
 pub fn write_entry(entry: &Entry, plain: bool) -> bool {
+    // 纯文本粘贴就是要甩掉格式，原始格式一个都不能带。
+    let raw = if plain { Vec::new() } else { load_raw(entry) };
     match entry.kind {
         Kind::Image => {
             if entry.content.starts_with("data:") {
-                return win_clip::write_text(&entry.content);
+                return win_clip::write_text(&raw, &entry.content);
             }
             // 附件是加密存放的：解密到内存再写剪贴板，不经过临时明文文件。
             match store::Store::read_attachment(&entry.content) {
@@ -93,10 +107,10 @@ pub fn write_entry(entry: &Entry, plain: bool) -> bool {
         _ => {
             if !plain {
                 if let Some(html) = entry.html.as_deref().filter(|h| !h.trim().is_empty()) {
-                    return win_clip::write_text_html(&entry.content, html);
+                    return win_clip::write_text_html(&raw, &entry.content, html);
                 }
             }
-            win_clip::write_text(&entry.content)
+            win_clip::write_text(&raw, &entry.content)
         }
     }
 }
@@ -232,9 +246,40 @@ pub fn paste_entry(id: i64, plain: bool, transient: bool, target: Option<HWND>) 
     true
 }
 
+/// 连续粘贴多条：按给定顺序逐条"写剪贴板 → 发粘贴键"。
+///
+/// 每条之间必须留出时间：目标程序要先把这一条取走，我们再覆盖剪贴板；否则几条会合并
+/// 成一次输入（Excel 里表现为只有第一格有内容）。附件丢了/记录被删了就跳过，不打断
+/// 后面的。返回实际粘成功的条数。
+pub fn paste_many(ids: &[i64], plain: bool, target: Option<HWND>) -> usize {
+    if ids.is_empty() { return 0; }
+    let cfg = crate::cfg();
+    if let Some(h) = target { crate::source::set_foreground(h); }
+    std::thread::sleep(std::time::Duration::from_millis(45));
+
+    let mut done = 0usize;
+    for (i, id) in ids.iter().enumerate() {
+        let Some(entry) = store::store().lock().unwrap_or_else(|p| p.into_inner()).get(*id) else {
+            continue;
+        };
+        if !write_entry(&entry, plain) { continue; }
+        if i > 0 { std::thread::sleep(std::time::Duration::from_millis(70)); }
+        send_paste(&cfg.paste_method);
+        store::store().lock().unwrap_or_else(|p| p.into_inner()).touch(*id);
+        done += 1;
+        std::thread::sleep(std::time::Duration::from_millis(80));
+    }
+    if done > 0 {
+        mark_pasted();
+        if cfg.paste_sound {
+            crate::sound::play("paste", cfg.sound_volume);
+        }
+    }
+    done
+}
+
 /// 纯文本粘贴热键：不打开面板，直接粘最新（或正在选中）的一条。
-pub fn paste_latest(plain: bool) {
-    let id = {
+pub fn paste_latest(plain: bool) {    let id = {
         let s = store::store().lock().unwrap_or_else(|p| p.into_inner());
         s.list(&store::Query::default()).first().map(|e| e.id)
     };

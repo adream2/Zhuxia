@@ -104,6 +104,9 @@ pub struct ClipboardCfg {
     pub pause: Option<bool>,
     /// 用低级键盘钩子接管 Win+V，替换系统剪贴板浮窗。
     pub takeover_win_v: Option<bool>,
+    /// 保存剪贴板里的**全部原始格式**（Excel 区域、Word RTF、Outlook 私有格式…），
+    /// 粘贴时原样写回。关掉后只保留文本 / HTML / 图片这几类归一化内容。
+    pub keep_formats: Option<bool>,
     pub window_pinned: Option<bool>,
     pub window_width: Option<i32>,
     pub window_height: Option<i32>,
@@ -115,6 +118,7 @@ pub struct ClipboardSettings {
     pub enabled: bool,
     pub capture_files: bool,
     pub capture_rich_text: bool,
+    pub keep_formats: bool,
     pub record_images: bool,
     pub dedupe: bool,
     pub persistent: bool,
@@ -1078,6 +1082,8 @@ impl Settings {
             capture_files: c.capture_files != Some(false),
             // 富文本默认开：Word / 网页复制过来本来就带格式，丢掉才是"改行为"
             capture_rich_text: c.capture_rich_text != Some(false),
+            // 默认开：Excel 区域 / Word 段落粘回去不走样，靠的就是这份原始格式。
+            keep_formats: c.keep_formats != Some(false),
             record_images: c.record_images != Some(false),
             dedupe: c.dedupe != Some(false),
             persistent: c.persistent != Some(false),

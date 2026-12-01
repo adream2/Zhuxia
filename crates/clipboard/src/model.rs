@@ -81,6 +81,12 @@ pub struct Entry {
     pub use_count: i32,
     /// 去重指纹（文本按归一化后的字节，图片按原始字节）。
     pub hash: u64,
+    /// 剪贴板原始格式快照的路径（DPAPI 密文）。空 = 只有归一化内容。
+    ///
+    /// Excel 区域、Word 段落、Outlook 邮件这些东西靠 `<text></text>` 是还原不出来的：
+    /// 它们在剪贴板里有一堆私有格式，必须原样存、原样写回。文件格式见
+    /// `win_clip::RawFmt` 的序列化。
+    pub raw: Option<String>,
     /// 图片格式（png/gif/jpg/webp），写回剪贴板时需要。
     pub ext: Option<String>,
     /// 这一条绑定的全局快捷键，空串表示没设。

@@ -475,7 +475,7 @@ C:/Windows/explorer.exe", None, "Explorer", 1_200_000));
         }
         "text" => {
             let txt = args.get(2).cloned().unwrap_or_else(|| "hello".into());
-            println!("write={}", clipboard::win_clip::write_text(&txt));
+            println!("write={}", clipboard::win_clip::write_text(&[], &txt));
             println!("read={:?}", clipboard::win_clip::read_text());
         }
         "image" => {

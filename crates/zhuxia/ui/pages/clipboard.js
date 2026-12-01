@@ -91,6 +91,7 @@ function pageClipboard() {
     sw(v.enabled, (x) => cpatch({ enabled: x }))));
   c1.append(row("记录复制的文件", "Explorer 里的文件 / 文件夹路径", sw(v.captureFiles, (x) => cpatch({ captureFiles: x }))));
   c1.append(row("记录富文本", "保留 HTML 格式（Word / 网页 / WPS）", sw(v.captureRichText, (x) => cpatch({ captureRichText: x }))));
+  c1.append(row("保留原始格式", "Excel 区域 / Word 段落 / Outlook 邮件粘回去不走样；单条最多 4MB", sw(v.keepFormats, (x) => cpatch({ keepFormats: x }))));
   c1.append(row("记录图片", "含 GIF（保留动画原始字节）", sw(v.recordImages, (x) => cpatch({ recordImages: x }))));
   c1.append(row("内容去重", "同一内容再次复制只更新时间并置顶", sw(v.dedupe, (x) => cpatch({ dedupe: x }))));
   c1.append(row("持久化", "关闭 = 只保留本次运行（最多 500 条，重启即清）", sw(v.persistent, (x) => cpatch({ persistent: x }))));

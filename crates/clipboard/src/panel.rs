@@ -93,6 +93,11 @@ enum Tab {
 }
 
 impl Tab {
+    /// 分组名（提示语、确认框里用，和标签栏保持同一份文案）。
+    fn label(self) -> &'static str {
+        TAB_LABELS.iter().find(|(_, t)| *t == self).map(|(l, _)| *l).unwrap_or("全部")
+    }
+
     fn filter(self) -> Filter {
         match self {
             Tab::All => Filter::All,
@@ -119,6 +124,10 @@ struct Panel {
     sort: Sort,
     entries: Vec<Entry>,
     sel: usize,
+    /// 多选：按**点击顺序**记 id，Enter 就照这个顺序依次粘贴。
+    /// 空 = 单选模式（沿用「单击即粘」）。存 id 不存下标，是因为过滤、置顶、删除
+    /// 都会让下标整体漂移。
+    multi: Vec<i64>,
     scroll: usize,
     hover: i32,
     /// 鼠标是否压在行尾的收藏按钮上
@@ -145,6 +154,8 @@ struct Panel {
 }
 
 const PLACEHOLDER: &str = "搜索内容 / 备注 / 标签 / 来源";
+/// 备份文件对话框的筛选器：「说明\0模式\0…\0\0」——结尾必须是两个 NUL。
+const BACKUP_FILTER: &str = "驻匣剪贴板备份 (*.zxcb)\0*.zxcb\0全部文件 (*.*)\0*.*\0\0";
 
 impl Panel {
     fn dip(&self, v: f32) -> f32 {
@@ -200,6 +211,12 @@ impl Panel {
             sort: self.sort,
         };
         self.entries = store::store().lock().unwrap_or_else(|p| p.into_inner()).list(&q);
+        // 过滤/删除之后，多选里可能有不在这批结果里的 id：留着会让「已选 N 条」
+        // 跟实际能粘的对不上。
+        if !self.multi.is_empty() {
+            let entries = &self.entries;
+            self.multi.retain(|id| entries.iter().any(|e| e.id == *id));
+        }
         if self.sel >= self.entries.len() {
             self.sel = self.entries.len().saturating_sub(1);
         }
@@ -307,6 +324,30 @@ impl Panel {
             self.canvas.fill_round(bx, by, bw, bh, self.dip(6.0), with_alpha(p.text, 0x08));
         }
         self.canvas.text("设置", bx, by, bw, bh, self.dip(11.5), p.text, TextAlign::Center, VAlign::Center);
+
+        // 更多（导入 / 导出备份）：排在排序按钮左边，不抢「设置」的位置
+        let mw = self.dip(24.0);
+        let mx = sx - self.dip(6.0) - mw;
+        if self.hover == 820 {
+            self.canvas.fill_round(mx, by, mw, bh, self.dip(6.0), p.hover);
+        }
+        self.canvas.text("⋯", mx, by, mw, bh, self.dip(13.0), p.subtle, TextAlign::Center, VAlign::Center);
+
+        // 清除：只在当前分组里有「可清除」的记录时才亮起（密钥与收藏永远不动，
+        // 所以「收藏」「密钥」两个分组下它一直是灰的）。
+        let cw = self.dip(44.0);
+        let cx = mx - self.dip(6.0) - cw;
+        let n = self.clearable();
+        let tint = if n > 0 { p.danger } else { p.subtle };
+        if self.hover == 830 && n > 0 {
+            self.canvas.fill_round(cx, by, cw, bh, self.dip(6.0), with_alpha(p.danger, 0x1A));
+        }
+        self.canvas.text("清除", cx, by, cw, bh, self.dip(11.5), tint, TextAlign::Center, VAlign::Center);
+    }
+
+    /// 当前分组（含搜索词）里可以被「清除」删掉的条数：排除收藏与密钥。
+    fn clearable(&self) -> usize {
+        self.entries.iter().filter(|e| !e.pinned && !e.secret).count()
     }
 
     /// 搜索框的外框与放大镜：原生 EDIT 只有经典边框，自己画一圈底，输入框才看得出是个框。
@@ -386,8 +427,13 @@ impl Panel {
             let row = (x0, y + self.dip(2.0), lw, row_h - self.dip(4.0));
             let selected = idx == self.sel;
             let hovered = self.hover == idx as i32;
+            let order = self.multi.iter().position(|id| *id == e.id);
 
-            if selected {
+            if order.is_some() {
+                // 多选项：底色比光标那行更实，徽标右上角标出粘贴顺序（见下面）。
+                self.canvas.fill_round(row.0, row.1, row.2, row.3, self.dip(9.0), with_alpha(p.accent, 0x2E));
+                self.canvas.fill_round(row.0, row.1 + self.dip(8.0), self.dip(3.0), row.3 - self.dip(16.0), self.dip(1.5), p.accent);
+            } else if selected {
                 self.canvas.fill_round(row.0, row.1, row.2, row.3, self.dip(9.0), with_alpha(p.accent, 0x20));
                 self.canvas.fill_round(row.0, row.1 + self.dip(8.0), self.dip(3.0), row.3 - self.dip(16.0), self.dip(1.5), p.accent);
             } else if hovered {
@@ -429,6 +475,16 @@ impl Panel {
                 if !drew_thumb {
                     self.canvas.text(e.kind.badge(), bx, by, bs, bs, self.dip(11.0), fg, TextAlign::Center, VAlign::Center);
                 }
+            }
+
+            // 多选顺序号：压在徽标右上角，不动布局也不跟行尾的收藏按钮抢地方。
+            if let Some(n) = order {
+                let d = self.dip(15.0);
+                let nx = bx + bs - d + self.dip(3.0);
+                let ny = by - self.dip(4.0);
+                self.canvas.fill_round(nx, ny, d, d, d / 2.0, p.accent);
+                self.canvas.text(&(n + 1).to_string(), nx, ny, d, d,
+                                 self.dip(9.5), p.card_solid, TextAlign::Center, VAlign::Center);
             }
 
             // 文本
@@ -517,9 +573,17 @@ impl Panel {
     fn draw_footer(&mut self, p: &theme::Palette) {
         let y = self.h as f32 - self.dip(FOOT_H);
         self.canvas.fill_rect(0.0, y, self.w as f32, self.dip(FOOT_H), with_alpha(p.text, 0x07));
-        let hints = "↑↓ 选择   Enter 粘贴   Ctrl+Enter 纯文本   Del 删除   右键更多";
+        // 多选时底栏换成「还差什么」的提示，比一堆常驻快捷键更有用。
+        let multi = self.multi.len();
+        let hints: String = if multi > 1 {
+            format!("已选 {multi} 条 · Enter 依次粘贴 · Ctrl+Enter 只贴纯文本 · Esc 取消选择")
+        } else if multi == 1 {
+            "已选 1 条 · 继续 Ctrl+点击 追加 · Enter 粘贴".to_string()
+        } else {
+            "↑↓ 选择   Enter 粘贴    Ctrl+点击 多选   Del 删除   右键更多".to_string()
+        };
         self.canvas.text(
-            hints, self.dip(PAD), y, self.w as f32 - self.dip(PAD) * 2.0, self.dip(FOOT_H),
+            &hints, self.dip(PAD), y, self.w as f32 - self.dip(PAD) * 2.0, self.dip(FOOT_H),
             self.dip(10.5), p.subtle, TextAlign::Near, VAlign::Center,
         );
     }
@@ -903,6 +967,14 @@ impl Panel {
             if x >= sx && x <= sx + self.dip(56.0) {
                 return Some(810);
             }
+            let mx = sx - self.dip(6.0) - self.dip(24.0);
+            if x >= mx && x <= mx + self.dip(24.0) {
+                return Some(820);
+            }
+            let cx = mx - self.dip(6.0) - self.dip(44.0);
+            if x >= cx && x <= cx + self.dip(44.0) {
+                return Some(830);
+            }
         }
         None
     }
@@ -912,13 +984,15 @@ impl Panel {
             match hit {
                 900 => {
                     // 面板是 TOPMOST，先把面板收起来，设置窗口才看得见。
-                    hide();
+                    self.hide_self();
                     crate::open_settings();
                 }
                 810 => {
                     self.sort = self.sort.next();
                     self.reload();
                 }
+                820 => self.more_menu(),
+                830 => self.clear_current(),
                 _ => {}
             }
             return;
@@ -931,15 +1005,56 @@ impl Panel {
             return;
         }
         if let Some(idx) = self.row_at(x, y) {
-            self.sel = idx;
             if self.hit_pin(x, y, idx) {
+                self.sel = idx;
                 self.toggle_pin(idx);
                 return;
             }
+            let (ctrl, shift) = unsafe {
+                (GetKeyState(VK_CONTROL.0 as i32) < 0, GetKeyState(VK_SHIFT.0 as i32) < 0)
+            };
+            if ctrl {
+                self.toggle_multi(idx);
+                return;
+            }
+            if shift {
+                self.extend_multi(idx);
+                return;
+            }
+            // 普通点击 = 单选即粘。顺手清掉多选，否则下一次 Enter 会粘出一串。
+            self.multi.clear();
+            self.sel = idx;
             if let Some(e) = self.selected() {
                 self.paste(e, false);
             }
         }
+    }
+
+    /// Ctrl+点击：把这一条加进/移出多选。顺序 = 点击顺序，Enter 就按这个顺序粘。
+    fn toggle_multi(&mut self, idx: usize) {
+        let Some(id) = self.entries.get(idx).map(|e| e.id) else { return };
+        self.sel = idx;
+        if let Some(pos) = self.multi.iter().position(|x| *x == id) {
+            self.multi.remove(pos);
+        } else {
+            self.multi.push(id);
+        }
+        self.hover = idx as i32;
+        self.invalidate();
+    }
+
+    /// Shift+点击：从光标那一行到目标行整段追加（已有的不重复加）。
+    fn extend_multi(&mut self, idx: usize) {
+        let (a, b) = if self.sel <= idx { (self.sel, idx) } else { (idx, self.sel) };
+        for i in a..=b {
+            if let Some(id) = self.entries.get(i).map(|e| e.id) {
+                if !self.multi.contains(&id) {
+                    self.multi.push(id);
+                }
+            }
+        }
+        self.sel = idx;
+        self.invalidate();
     }
 
     fn toggle_pin(&mut self, idx: usize) {
@@ -954,6 +1069,15 @@ impl Panel {
         }
     }
 
+    /// 从面板自己发起「收起」：直接动自己的字段，不走 dispatch。
+    ///
+    /// `hide()` 是 SendMessage 到 dispatcher，最终 `hide_now()` 会**再取一次**
+    /// `&mut Panel` 去收悬停卡——而我们此刻正持有一个，两个 `&mut` 同时存活是 UB。
+    fn hide_self(&mut self) {
+        self.hide_card();
+        unsafe { let _ = ShowWindow(self.hwnd, SW_HIDE); }
+    }
+
     fn ensure_visible(&mut self) {
         let visible = self.rows_visible();
         if self.sel < self.scroll {
@@ -963,17 +1087,166 @@ impl Panel {
         }
     }
 
+    /// 头部「⋯」：历史备份的进出口。分开两项是因为「密钥」记录默认不进导出包，
+    /// 真要备份密码库得自己点第二项，不能顺手就把口令写进文件。
+    fn more_menu(&mut self) {
+        use zx_ui::menu::{self, Item};
+        let mut pt = POINT::default();
+        unsafe { let _ = GetCursorPos(&mut pt); }
+        let items = [
+            Item::new(1, "导出历史（加密）…"),
+            Item::new(2, "导出历史（含密钥）…"),
+            Item::new(3, "导入历史…"),
+        ];
+        match menu::popup(self.hwnd, pt.x, pt.y, &items) {
+            1 => self.export_history(false),
+            2 => self.export_history(true),
+            3 => self.import_history(),
+            _ => {}
+        }
+    }
+
+    fn export_history(&mut self, include_secrets: bool) {
+        let hint = if include_secrets {
+            "导出包会包含「密钥」分类的记录，整个包用这个口令加密。"
+        } else {
+            "导出包用这个口令加密；换电脑或重装后导入时，要输入同一个口令。"
+        };
+        let Some(pass) = ask_password("导出剪贴板历史", hint, true) else { return };
+        // 口令框关掉之后面板可能已经失活收起；文件对话框挂在隐藏的 owner 上有可能
+        // 干脆不显示（模态循环却已经在跑，看起来就是点了没反应）。宁可不要 owner。
+        let owner = if is_visible() { self.hwnd } else { HWND::default() };
+        let Some(path) = crate::portable::pick_save(
+            "导出剪贴板历史", BACKUP_FILTER, "zhuxia-clipboard.zxcb", owner) else { return };
+
+        self.toast("正在导出…");
+        // 打包要解密所有附件、还要算 PBKDF2，别卡在 UI 线程上。
+        std::thread::spawn(move || {
+            match crate::portable::export_to(&path, &pass, include_secrets) {
+                Ok((n, skipped)) => {
+                    zx_core::log::info(format!("导出剪贴板历史 {n} 条（跳过 {skipped}）→ {}", path.display()));
+                    let tail = if skipped > 0 { format!("，跳过 {skipped} 条") } else { String::new() };
+                    crate::panel::toast(&format!("已导出 {n} 条{tail}"));
+                }
+                Err(e) => {
+                    zx_core::log::warn(format!("导出失败：{e}"));
+                    crate::panel::toast(&format!("导出失败：{e}"));
+                }
+            }
+        });
+    }
+
+    fn import_history(&mut self) {
+        let owner = if is_visible() { self.hwnd } else { HWND::default() };
+        let Some(path) = crate::portable::pick_open("导入剪贴板历史", BACKUP_FILTER, owner) else {
+            return;
+        };
+        let Some(pass) = ask_password("导入剪贴板历史", "输入导出这个备份时设置的口令。", false) else {
+            return;
+        };
+        self.toast("正在导入…");
+        std::thread::spawn(move || {
+            match crate::portable::import_from(&path, &pass) {
+                Ok((n, skipped)) => {
+                    zx_core::log::info(format!("导入剪贴板历史 {n} 条（跳过 {skipped}）← {}", path.display()));
+                    crate::panel::refresh();
+                    let tail = if skipped > 0 { format!("，跳过 {skipped} 条") } else { String::new() };
+                    crate::panel::toast(&format!("已导入 {n} 条{tail}"));
+                    crate::panel::show(false);
+                }
+                Err(e) => {
+                    zx_core::log::warn(format!("导入失败：{e}"));
+                    crate::panel::toast(&format!("导入失败：{e}"));
+                }
+            }
+        });
+    }
+
+    /// 按当前分组清除：只删这个分组里看得见的、非收藏非密钥的记录。
+    ///
+    /// 范围取的是内存里这份 `entries`（已经过 tab + 搜索词过滤），
+    /// 所以「确认框上的条数」和「真正删掉的」永远是同一批 id。
+    fn clear_current(&mut self) {
+        let ids: Vec<i64> = self
+            .entries
+            .iter()
+            .filter(|e| !e.pinned && !e.secret)
+            .map(|e| e.id)
+            .collect();
+        if ids.is_empty() {
+            let msg = format!("「{}」里没有可清除的记录（收藏与密钥不会被动）", self.tab.label());
+            self.toast(&msg);
+            return;
+        }
+        let scope = if self.text.trim().is_empty() {
+            format!("「{}」分组", self.tab.label())
+        } else {
+            format!("「{}」分组 + 搜索「{}」", self.tab.label(), self.text.trim())
+        };
+        let msg = format!(
+            "清除{scope}里的 {} 条记录？\r\n\r\n收藏与密钥不会被删除。此操作不可撤销。",
+            ids.len()
+        );
+        let w = wide(&msg);
+        let t = wide("驻匣 · 剪贴板");
+        // 弹框会让面板失去激活，WM_ACTIVATE 里「失活就收起」那条规则要先按住，
+        // 否则确认框还开着，背后的面板先没了。
+        self.in_dialog = true;
+        let r = unsafe {
+            MessageBoxW(self.hwnd, PCWSTR(w.as_ptr()), PCWSTR(t.as_ptr()),
+                        MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2)
+        };
+        self.in_dialog = false;
+        if r != IDYES {
+            return;
+        }
+        let n = store::store()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .delete_many(&ids);
+        self.multi.clear();
+        self.reload();
+        let done = format!("已清除 {n} 条");
+        self.toast(&done);
+    }
+
     fn paste(&mut self, entry: Entry, plain: bool) {
         let id = entry.id;
         self.hide_card();
-        hide();
+        self.multi.clear();
+        self.hide_self();
         std::thread::sleep(std::time::Duration::from_millis(55));
         if !crate::paste::paste_entry(id, plain, false, Some(self.target)) {
-            show(true);
+            show_later(true);
             // 这里本来又走了一遍 `panel_of(self.hwnd)`——`self` 就是那个 `&mut Panel`，
             // 再取一次等于两个 `&mut` 同时存活。直接用 `self`。
             self.toast("粘贴失败：内容已不可用");
         }
+    }
+
+    /// 多选连续粘贴：按点击顺序，一条一条地写剪贴板并触发目标程序的粘贴。
+    ///
+    /// 用途很具体：在表格里选 5 条数据 → Enter → 顺着当前列往下贴。
+    ///
+    /// 放在后台线程跑：每条之间要等目标程序取走数据（约 150ms），选 20 条就是 3 秒，
+    /// 留在 UI 线程上会把面板、托盘、热键回显一起冻住。
+    fn paste_many(&mut self, plain: bool) {
+        let ids = std::mem::take(&mut self.multi);
+        // HWND 里是指针，不能跨线程搬；按 isize 传，进线程再还原。
+        let target_raw = self.target.0 as isize;
+        self.hide_card();
+        self.hide_self();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(55));
+            let target = HWND(target_raw as *mut core::ffi::c_void);
+            let n = crate::paste::paste_many(&ids, plain, Some(target));
+            if n == 0 {
+                crate::panel::show_later(true);
+                crate::panel::toast("粘贴失败：内容已不可用");
+            } else if n < ids.len() {
+                zx_core::log::warn(format!("连续粘贴：{}/{} 条成功", n, ids.len()));
+            }
+        });
     }
 
     fn on_key(&mut self, vk: u16, ctrl: bool, shift: bool, alt: bool) -> bool {
@@ -1012,8 +1285,18 @@ impl Panel {
                 true
             }
             0x0D => {
-                if let Some(e) = self.selected() {
-                    self.paste(e, ctrl);
+                // 多选优先：Ctrl+点击选了几条，Enter 就按那个顺序依次粘。
+                match self.multi.len() {
+                    0 => {
+                        if let Some(e) = self.selected() { self.paste(e, ctrl); }
+                    }
+                    1 => {
+                        let id = self.multi[0];
+                        if let Some(e) = self.entries.iter().find(|e| e.id == id).cloned() {
+                            self.paste(e, ctrl);
+                        }
+                    }
+                    _ => self.paste_many(ctrl),
                 }
                 true
             }
@@ -1063,7 +1346,13 @@ impl Panel {
                 true
             }
             0x1B => {
-                hide();
+                // Esc 先退多选，再按一次才关面板——一串选错时不用重新打开。
+                if !self.multi.is_empty() {
+                    self.multi.clear();
+                    self.invalidate();
+                } else {
+                    self.hide_self();
+                }
                 true
             }
             _ => {
@@ -1103,7 +1392,7 @@ impl Panel {
         let Some(e) = self.selected() else { return };
         let pin_label = if e.pinned { "取消收藏" } else { "收藏并置顶" };
         let secret_label = if e.secret { "移出密钥" } else { "收进密钥…" };
-        let items = [
+        let mut items = vec![
             Item::new(1, "粘贴"),
             Item::new(2, "纯文本粘贴"),
             Item::new(3, "复制到剪贴板"),
@@ -1123,8 +1412,16 @@ impl Panel {
             Item::sep(),
             Item::new(11, "删除"),
         ];
+        // 右键点到的这一条本身在多选里，才给「依次粘贴」——否则用户以为只粘这一条。
+        let selected_multi = self.multi.contains(&e.id);
+        if selected_multi && self.multi.len() > 1 {
+            let n = self.multi.len();
+            items.insert(0, Item::new(16, format!("依次粘贴选中的 {n} 条")));
+            items.insert(1, Item::sep());
+        }
         let cmd = menu::popup(self.hwnd, x, y, &items);
         match cmd {
+            16 => self.paste_many(false),
             1 => self.paste(e.clone(), false),
             2 => self.paste(e.clone(), true),
             3 => {
@@ -1253,7 +1550,7 @@ impl Panel {
         let Some(v) = form(
             "密钥信息",
             "标题和描述只用来分辨用途；粘贴时只会写入密钥本身的内容。",
-            &[("标题", &default_title, false), ("描述（可留空）", &e.note, false)],
+            &[("标题", &default_title, false, false), ("描述（可留空）", &e.note, false, false)],
         ) else {
             return;
         };
@@ -1514,6 +1811,19 @@ pub fn show_search() {
     dispatch(WM_CLIP_SEARCH, 0);
 }
 
+/// 延后显示，不等 UI 线程处理（内部错误路径用：不能在自己持有 `&mut Panel` 时
+/// 再让同一线程去取一份）。
+pub fn show_later(focus_search: bool) {
+    let d = DISPATCHER.load(std::sync::atomic::Ordering::SeqCst);
+    if d == 0 {
+        return;
+    }
+    unsafe {
+        let _ = PostMessageW(HWND(d as *mut core::ffi::c_void), WM_CLIP_SHOW,
+                             WPARAM(if focus_search { 1 } else { 0 }), LPARAM(0));
+    }
+}
+
 fn dispatch(msg: u32, arg: usize) {
     let d = DISPATCHER.load(std::sync::atomic::Ordering::SeqCst);
     if d == 0 {
@@ -1610,6 +1920,7 @@ fn create_panel(focus_search: bool) {
         sort: Sort::from_name(&crate::cfg().sort),
         entries: Vec::new(),
         sel: 0,
+        multi: Vec::new(),
         scroll: 0,
         hover: -1,
         hover_pin: -1,
@@ -2481,11 +2792,35 @@ thread_local! {
 }
 
 fn prompt(title: &str, hint: &str, initial: &str, multiline: bool) -> Option<String> {
-    let fields = [("", initial, multiline)];
+    let fields = [("", initial, multiline, false)];
     form(title, hint, &fields).and_then(|mut v| if v.is_empty() { None } else { Some(v.remove(0)) })
 }
 
-fn form(title: &str, hint: &str, fields: &[(&str, &str, bool)]) -> Option<Vec<String>> {
+/// 口令输入：单行 + `ES_PASSWORD` 掩码。`confirm=true` 时要求输两遍（导出包用，
+/// 口令打错一个字符就打不开自己的备份了）。
+fn ask_password(title: &str, hint: &str, confirm: bool) -> Option<String> {
+    let mut fields: Vec<(&str, &str, bool, bool)> = vec![("口令", "", false, true)];
+    if confirm {
+        fields.push(("再输一次", "", false, true));
+    }
+    let v = form(title, hint, &fields)?;
+    let pass = v.first().cloned().unwrap_or_default();
+    if pass.trim().is_empty() {
+        return None;
+    }
+    if confirm && v.get(1).map(|s| s.as_str()) != Some(pass.as_str()) {
+        unsafe {
+            MessageBoxW(HWND::default(),
+                        windows::core::w!("两次输入的口令不一致，导出已取消。"),
+                        windows::core::w!("驻匣 · 剪贴板"),
+                        MB_OK | MB_ICONWARNING);
+        }
+        return None;
+    }
+    Some(pass)
+}
+
+fn form(title: &str, hint: &str, fields: &[(&str, &str, bool, bool)]) -> Option<Vec<String>> {
     let panel_ptr = PANEL.with(|p| *p.borrow());
     if !panel_ptr.is_null() {
         unsafe { (*panel_ptr).in_dialog = true; }
@@ -2497,7 +2832,7 @@ fn form(title: &str, hint: &str, fields: &[(&str, &str, bool)]) -> Option<Vec<St
     out
 }
 
-fn form_inner(title: &str, hint: &str, fields: &[(&str, &str, bool)]) -> Option<Vec<String>> {
+fn form_inner(title: &str, hint: &str, fields: &[(&str, &str, bool, bool)]) -> Option<Vec<String>> {
     unsafe {
         let hinst = GetModuleHandleW(None).unwrap_or_default();
         static NAME: std::sync::OnceLock<Vec<u16>> = std::sync::OnceLock::new();
@@ -2550,14 +2885,14 @@ fn form_inner(title: &str, hint: &str, fields: &[(&str, &str, bool)]) -> Option<
         if !hint.is_empty() {
             y += px(20.0);
         }
-        let mut layout: Vec<(&str, i32, i32, i32, bool)> = Vec::new();
-        for (label, _, multiline) in fields {
+        let mut layout: Vec<(&str, i32, i32, i32, bool, bool)> = Vec::new();
+        for (label, _, multiline, password) in fields {
             let label_y = y;
             if !label.is_empty() {
                 y += px(18.0);
             }
             let eh = if *multiline { px(120.0) } else { edit_h };
-            layout.push((*label, label_y, y, eh, *multiline));
+            layout.push((*label, label_y, y, eh, *multiline, *password));
             y += eh + px(12.0);
         }
         let btn_w = px(88.0);
@@ -2605,7 +2940,7 @@ fn form_inner(title: &str, hint: &str, fields: &[(&str, &str, bool)]) -> Option<
         }
 
         let mut edits = Vec::new();
-        for (label, label_y, ey, eh, multiline) in &layout {
+        for (label, label_y, ey, eh, multiline, password) in &layout {
             if !label.is_empty() {
                 let lw = wide(label);
                 let h = CreateWindowExW(
@@ -2628,6 +2963,9 @@ fn form_inner(title: &str, hint: &str, fields: &[(&str, &str, bool)]) -> Option<
             if *multiline {
                 st = WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(ES_MULTILINE as u32)
                     | WINDOW_STYLE(ES_AUTOVSCROLL as u32) | WS_VSCROLL;
+            } else if *password {
+                // 口令框：掩码显示，截图/录屏时也不会把口令漏出去。
+                st |= WINDOW_STYLE(ES_PASSWORD as u32);
             }
             let edit = CreateWindowExW(
                 WS_EX_CLIENTEDGE,

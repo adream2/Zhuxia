@@ -109,14 +109,16 @@ fn with_clipboard<T>(f: impl FnOnce() -> T) -> Option<T> {
     None
 }
 
-fn hglobal_bytes(h: HANDLE) -> Option<Vec<u8>> {
+/// 把 HGLOBAL 里的字节拷出来。`cap>0` 时**先看大小再决定要不要拷**——
+/// 一个 200MB 的 `Biff12` 没有必要先拷进内存再丢掉，而且拷的时候剪贴板是被锁着的。
+fn hglobal_bytes(h: HANDLE, cap: usize) -> Option<Vec<u8>> {
     if h.is_invalid() {
         return None;
     }
     let hg = HGLOBAL(h.0);
     unsafe {
         let size = GlobalSize(hg);
-        if size == 0 {
+        if size == 0 || (cap > 0 && size > cap) {
             return None;
         }
         let p = GlobalLock(hg) as *const u8;
@@ -131,11 +133,162 @@ fn hglobal_bytes(h: HANDLE) -> Option<Vec<u8>> {
 }
 
 fn read_format_bytes(id: u32) -> Option<Vec<u8>> {
+    read_format_bytes_capped(id, 0)
+}
+
+fn read_format_bytes_capped(id: u32, cap: usize) -> Option<Vec<u8>> {
     if id == 0 {
         return None;
     }
     let h = unsafe { GetClipboardData(id) }.ok()?;
-    hglobal_bytes(h)
+    hglobal_bytes(h, cap)
+}
+
+/// 剪贴板里的一条原始格式。
+///
+/// 为什么要存这个：Excel 复制一块区域，剪贴板里是 `Biff12` / `XML Spreadsheet` /
+/// `Csv` 等一堆格式；Word 复制一段是 `Rich Text Format`；Outlook 还有 `RenPrivateItem`。
+/// 只留「文本 + HTML」的话，粘回目标程序只能是近似还原——表格变文本、样式全丢。
+#[derive(Clone, Debug, Default)]
+pub struct RawFmt {
+    /// 标准格式号（`CF_*`）；自定义格式保留注册时的号，同时带 `name`。
+    pub id: u32,
+    /// 自定义格式的注册名。恢复时按名字重新注册，号在别的进程里可能不一样。
+    pub name: Option<String>,
+    pub bytes: Vec<u8>,
+}
+
+/// 原始格式包的两个上限：单条格式 / 整包。
+///
+/// 一个 100 万行的 Excel 区域能吐出几百 MB 的 `Biff12`：这种时候保存格式的收益
+/// 远小于卡住采集线程和撑爆磁盘的代价——超限的格式直接丢掉，文本和 HTML 还在。
+/// 放在这里是为了让「采集」和「临时粘贴的快照」用同一组数，不要各写一份。
+pub const RAW_EACH_MAX: usize = 1 << 20;
+pub const RAW_TOTAL_MAX: usize = 4 << 20;
+
+/// 不值得存原始字节的格式：要么我们能原样重造，要么拿到的是 GDI 句柄/进程私有内存。
+///
+/// - 1/7/13 `CF_TEXT`/`CF_OEMTEXT`/`CF_UNICODETEXT`：从正文重造
+/// - 2/3/8/9/14/17 位图与图元文件：`GetClipboardData` 返回的是**句柄**，
+///   `GlobalLock` 拿到的不是像素数据，存下来毫无意义（图片我们另有一条路）
+/// - 15 `CF_HDROP`：从路径列表重造
+/// - 0x80–0x8F 所有者绘制 / `CF_DSP*`：同上
+/// - 0x0200–0x03FF 进程私有 / GDI 对象：跨进程根本不可用
+fn skip_format(id: u32) -> bool {
+    matches!(id, 1 | 2 | 3 | 7 | 8 | 9 | 10 | 13 | 14 | 15 | 16 | 17 | 0x0080..=0x008F | 0x0200..=0x03FF)
+}
+
+/// 我们能自己重造的注册名格式，也不存。
+fn skip_format_name(name: &str) -> bool {
+    matches!(name, "HTML Format" | "PNG" | "GIF" | "JFIF" | "WebP" | "BMP")
+        || name.eq_ignore_ascii_case("text/html")
+}
+
+fn format_name(id: u32) -> Option<String> {
+    let mut buf = [0u16; 128];
+    let n = unsafe { GetClipboardFormatNameW(id, &mut buf) };
+    if n <= 0 {
+        return None;
+    }
+    let n = (n as usize).min(buf.len());
+    Some(String::from_utf16_lossy(&buf[..n]))
+}
+
+/// 读一遍剪贴板里的全部原始格式。
+///
+/// 两个上限都是为了不让"复制一个 200MB 的表格"把内存和磁盘撑爆：
+/// 单条格式 `max_each`、合计 `max_total`，超了就跳过（宁可丢格式，不能丢整个记录）。
+pub fn read_all_formats(max_each: usize, max_total: usize) -> Vec<RawFmt> {
+    with_clipboard(|| {
+        let mut out: Vec<RawFmt> = Vec::new();
+        let mut total = 0usize;
+        let mut id = unsafe { EnumClipboardFormats(0) };
+        while id != 0 {
+            if !skip_format(id) {
+                let name = if id >= 0xC000 { format_name(id) } else { None };
+                if !name.as_deref().is_some_and(skip_format_name) {
+                    // 延迟渲染的格式在这里会被真渲染出来，拿到的就是最终字节。
+                    if let Some(bytes) = read_format_bytes_capped(id, max_each) {
+                        if !bytes.is_empty() && total + bytes.len() <= max_total {
+                            total += bytes.len();
+                            out.push(RawFmt { id, name, bytes });
+                        }
+                    }
+                }
+            }
+            id = unsafe { EnumClipboardFormats(id) };
+        }
+        out
+    })
+    .unwrap_or_default()
+}
+
+const RAW_MAGIC: [u8; 4] = *b"ZXRF";
+
+/// 序列化成一段自描述的二进制（比 JSON 存字节数组省 3~4 倍体积）。
+///
+/// ```text
+/// "ZXRF" u16 version=1 u16 count
+/// repeat: u32 id, u16 name_len(字节数), name(UTF-16LE), u32 data_len, data
+/// ```
+pub fn encode_formats(list: &[RawFmt]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(64);
+    out.extend_from_slice(&RAW_MAGIC);
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&(list.len().min(u16::MAX as usize) as u16).to_le_bytes());
+    for f in list {
+        out.extend_from_slice(&f.id.to_le_bytes());
+        let name: Vec<u8> = f.name.as_deref().unwrap_or("").encode_utf16().flat_map(|c| c.to_le_bytes()).collect();
+        out.extend_from_slice(&(name.len().min(u16::MAX as usize) as u16).to_le_bytes());
+        out.extend_from_slice(&name);
+        out.extend_from_slice(&(f.bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(&f.bytes);
+    }
+    out
+}
+
+pub fn decode_formats(blob: &[u8]) -> Vec<RawFmt> {
+    fn u16at(b: &[u8], at: usize) -> Option<u16> {
+        b.get(at..at + 2).map(|s| u16::from_le_bytes([s[0], s[1]]))
+    }
+    fn u32at(b: &[u8], at: usize) -> Option<u32> {
+        b.get(at..at + 4).map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    }
+    if blob.len() < 8 || blob[..4] != RAW_MAGIC {
+        return Vec::new();
+    }
+    let Some(count) = u16at(blob, 6) else { return Vec::new() };
+    let mut at = 8usize;
+    let mut out = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        let Some(id) = u32at(blob, at) else { break };
+        at += 4;
+        let Some(name_len) = u16at(blob, at) else { break };
+        at += 2;
+        let name_len = name_len as usize;
+        let Some(name_raw) = blob.get(at..at + name_len) else { break };
+        at += name_len;
+        let name: String = String::from_utf16_lossy(
+            &name_raw.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect::<Vec<_>>(),
+        );
+        let Some(len) = u32at(blob, at) else { break };
+        at += 4;
+        let len = len as usize;
+        let Some(bytes) = blob.get(at..at + len) else { break };
+        at += len;
+        // 这是一份来自磁盘的数据，可能被手工改过：标准格式里那几个「我们能重造」的
+        // 绝不能原样写回去——同一个格式在剪贴板里只能 Set 一次，CF_UNICODETEXT
+        // 被它占了的话，正文就再也写不进去了。
+        if skip_format(id) || (!name.is_empty() && skip_format_name(&name)) {
+            continue;
+        }
+        out.push(RawFmt {
+            id,
+            name: if name.is_empty() { None } else { Some(name) },
+            bytes: bytes.to_vec(),
+        });
+    }
+    out
 }
 
 /// 按注册名读原始字节（`HTML Format` / `PNG` / `GIF` …）。
@@ -435,26 +588,41 @@ fn set_files(paths: &[String]) -> bool {
     set_bytes(CF_HDROP, &payload)
 }
 
-/// 写纯文本（只放 `CF_UNICODETEXT`；系统会自动为 Chromium 系提供 UTF-8 转换）。
-pub fn write_text(text: &str) -> bool {
-    begin_own_write(rules::text_hash(text), 0);
+/// 一次开剪贴板：先铺原始格式，再写我们自己生成的文本/HTML。
+///
+/// 顺序不能反——同名格式后写的覆盖先写的，而原始格式里**不含**我们能重造的那几个
+/// （见 `skip_format`），所以两边不会打架。
+fn with_clipboard_write(raw: &[RawFmt], f: impl FnOnce() -> bool) -> bool {
     with_clipboard(|| {
         unsafe { let _ = EmptyClipboard(); }
-        set_wide(CF_UNICODETEXT, text)
+        for r in raw {
+            let id = match r.name.as_deref() {
+                Some(n) => format_id(n),
+                None => r.id,
+            };
+            if id != 0 {
+                let _ = set_bytes(id, &r.bytes);
+            }
+        }
+        f()
     })
     .unwrap_or(false)
 }
 
-pub fn write_text_html(text: &str, html: &str) -> bool {
+/// 写纯文本（只放 `CF_UNICODETEXT`；系统会自动为 Chromium 系提供 UTF-8 转换）。
+pub fn write_text(raw: &[RawFmt], text: &str) -> bool {
+    begin_own_write(rules::text_hash(text), 0);
+    with_clipboard_write(raw, || set_wide(CF_UNICODETEXT, text))
+}
+
+pub fn write_text_html(raw: &[RawFmt], text: &str, html: &str) -> bool {
     let cf = rules::encode_cf_html(html);
     begin_own_write(rules::text_hash(text), rules::text_hash(&cf));
-    with_clipboard(|| {
-        unsafe { let _ = EmptyClipboard(); }
+    with_clipboard_write(raw, || {
         let a = set_wide(CF_UNICODETEXT, text);
         let b = set_bytes(format_id(FMT_HTML), cf.as_bytes());
         a && b
     })
-    .unwrap_or(false)
 }
 
 pub fn write_files(paths: &[String]) -> bool {
@@ -585,8 +753,10 @@ pub fn clear_clipboard() {
 
 /// 粘贴前把用户原来的剪贴板内容留住，粘贴完再放回去。
 pub enum Snapshot {
-    Text(String),
-    TextHtml(String, String),
+    /// 纯文本 + 它的原始格式（恢复时要把 `Biff12` 这类私有格式一并放回去，
+    /// 否则"粘贴后恢复原剪贴板"会把用户的 Excel 区域悄悄降级成纯文本）
+    Text(String, Vec<RawFmt>),
+    TextHtml(String, String, Vec<RawFmt>),
     Image(Vec<u8>, String),
     Files(Vec<String>),
     Empty,
@@ -601,17 +771,18 @@ pub fn snapshot() -> Snapshot {
     }
     let text = read_text();
     let html = read_html();
+    let raw = read_all_formats(RAW_EACH_MAX, RAW_TOTAL_MAX);
     match (text, html) {
-        (Some(t), Some(h)) => Snapshot::TextHtml(t, h),
-        (Some(t), None) => Snapshot::Text(t),
+        (Some(t), Some(h)) => Snapshot::TextHtml(t, h, raw),
+        (Some(t), None) => Snapshot::Text(t, raw),
         _ => Snapshot::Empty,
     }
 }
 
 pub fn restore(snap: Snapshot) -> bool {
     match snap {
-        Snapshot::Text(t) => write_text(&t),
-        Snapshot::TextHtml(t, h) => write_text_html(&t, &h),
+        Snapshot::Text(t, raw) => write_text(&raw, &t),
+        Snapshot::TextHtml(t, h, raw) => write_text_html(&raw, &t, &h),
         Snapshot::Image(bytes, ext) => {
             // 直接从内存写回：临时文件删掉后 CF_HDROP 会指向不存在的路径。
             write_image_bytes(&bytes, &ext, &[])
@@ -643,6 +814,33 @@ pub fn shell_open(path: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 原始格式包：自定义格式靠名字还原，标准格式靠号；两者都不能在往返里走样。
+    #[test]
+    fn raw_format_pack_roundtrips() {
+        let list = vec![
+            RawFmt { id: 0xC001, name: Some("Biff12".into()), bytes: vec![1, 2, 3, 4] },
+            RawFmt { id: 11, name: None, bytes: vec![0u8; 300] },
+            RawFmt { id: 0xC002, name: Some("Rich Text Format".into()), bytes: Vec::new() },
+        ];
+        let back = decode_formats(&encode_formats(&list));
+        assert_eq!(back.len(), 3);
+        assert_eq!(back[0].name.as_deref(), Some("Biff12"));
+        assert_eq!(back[0].bytes, vec![1, 2, 3, 4]);
+        assert!(back[1].name.is_none(), "标准格式不该凭空多出名字");
+        assert_eq!(back[1].bytes.len(), 300);
+        assert_eq!(back[2].name.as_deref(), Some("Rich Text Format"));
+    }
+
+    /// 截断/垃圾输入只能返回空，不能 panic（这个包来自磁盘，可能被改坏）。
+    #[test]
+    fn damaged_raw_pack_is_ignored_not_panicked() {
+        assert!(decode_formats(b"junk").is_empty());
+        assert!(decode_formats(&[]).is_empty());
+        let blob = encode_formats(&[RawFmt { id: 11, name: None, bytes: vec![9; 100] }]);
+        let cut = decode_formats(&blob[..blob.len() - 10]);
+        assert!(cut.is_empty(), "数据块被截断就整条丢弃，不留半截");
+    }
 
     /// 造一张 2×2 的 24 位 DIB，验证「内存流编码 PNG」这条新路径。
     #[test]

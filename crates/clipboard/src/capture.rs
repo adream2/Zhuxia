@@ -263,6 +263,13 @@ fn capture_once() {
         if win_clip::is_own_write(Some(hash)) || burst(hash) {
             return;
         }
+        // 原始格式：Excel 区域、Word 段落、Outlook 邮件这些东西靠 text/html 还原不了，
+        // 必须把剪贴板里的私有格式整包存下来，粘贴时再逐个写回。
+        let raw = if cfg.keep_formats {
+            save_raw(&win_clip::read_all_formats(win_clip::RAW_EACH_MAX, win_clip::RAW_TOTAL_MAX))
+        } else {
+            None
+        };
         commit(
             Entry {
                 kind,
@@ -270,6 +277,7 @@ fn capture_once() {
                 html: html_out,
                 preview: rules::build_preview(kind, &normalized, None),
                 hash,
+                raw,
                 ..blank(&source)
             },
             None,
@@ -317,6 +325,22 @@ fn burst(hash: u64) -> bool {
     store::is_burst(last, hash, at, now_ms())
 }
 
+/// 把原始格式包写进附件目录，返回路径。没有可存格式时返回 None。
+fn save_raw(list: &[win_clip::RawFmt]) -> Option<String> {
+    if list.is_empty() {
+        return None;
+    }
+    let blob = win_clip::encode_formats(list);
+    if blob.is_empty() {
+        return None;
+    }
+    let path = store::store()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .save_raw_blob(&blob)?;
+    Some(path)
+}
+
 fn read_image_file(path: &str) -> Option<(Vec<u8>, &'static str)> {
     let bytes = std::fs::read(path).ok()?;
     if bytes.is_empty() || bytes.len() > 64 * 1024 * 1024 {
@@ -334,8 +358,32 @@ fn read_image_file(path: &str) -> Option<(Vec<u8>, &'static str)> {
 }
 
 /// Discovery + Transformation + Dedup + Persistence + Notify。
+/// 已落盘的原始格式包的「所有权守卫」。
+///
+/// `commit()` 里有多条丢弃记录的早退路径，而包在进来之前就已经写盘了：
+/// 正常入库时 `disarm()` 把文件交给记录，其余情况析构时删掉。
+struct RawFile(Option<String>);
+
+impl RawFile {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for RawFile {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
 fn commit(mut entry: Entry, image_bytes: Option<Vec<u8>>) {
     let cfg = crate::cfg();
+    // 原始格式包在进这里之前就已经落盘了，而下面有好几条「这条不要了」的早退路径
+    // （按程序忽略、清理规则清空、图片存不下…）。守卫负责在这些路径上把文件收掉，
+    // 真正入库前才解除——否则每忽略一条就留一个几 KB~4MB 的孤儿附件。
+    let mut raw_file = RawFile(entry.raw.clone());
 
     // ---- 来源程序策略 ----
     for policy in &cfg.app_policies {
@@ -381,6 +429,11 @@ fn commit(mut entry: Entry, image_bytes: Option<Vec<u8>>) {
             && !entry.tags.iter().any(|t| t == "不保存")
         {
             entry.tags.push("不保存".into());
+            // 原始格式包也别留在盘上：这条记录本身都不进历史，附件就是纯垃圾，
+            // 而且它最大能有 4MB。
+            if let Some(p) = entry.raw.take() {
+                let _ = std::fs::remove_file(p);
+            }
             // 只在这一条第一次入库时打一行，别每次复制都刷屏
             zx_core::log::info(format!(
                 "这条剪贴板内容 {:.1} MB，超过 {} MB 上限：本次会话可用，但不写历史文件",
@@ -426,6 +479,8 @@ fn commit(mut entry: Entry, image_bytes: Option<Vec<u8>>) {
         s.add(entry.clone())
     };
     let Some(id) = id else { return };
+    // 入库成功：文件名归记录所有，守卫别再删它。
+    raw_file.disarm();
 
     // 参考实现把「复制音」放在落库之前，为的是手感；这里同样不等 I/O 完成。
     if cfg.sound {
