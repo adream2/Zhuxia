@@ -53,6 +53,32 @@ zhuxia.exe --settings（面板，按需启动）
 - 录屏把抓屏、合成、编码拆成独立线程，摄像头只取最新帧，避免队列延迟。
 - 面板渲染在 WebView2 内，配置变更走 section patch，只回传本模块视图。
 
+## 任务栏覆盖层：z 序怎么保
+
+任务栏形态的监视条是**贴到任务栏上的顶层分层窗口**（不是子窗口）：`WS_EX_LAYERED |
+WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST`，内容用 `UpdateLayeredWindow`
+一帧一帧整块送上屏。
+
+它和任务栏（`Shell_TrayWnd`）都是 topmost，而同一 band 里的 topmost 之间按激活顺序排
+z 序。Explorer 每次响应任务栏上的点击/切换，都会把任务栏重新插到 band 顶端，**贴在它
+上面的覆盖层就整体掉到它下面**——表现就是「操作任务栏时监视条闪一下、消失、过一会儿
+又自己回来」。
+
+所以覆盖层在创建时把自己登记成**任务栏的 owned window**（`GWLP_HWNDPARENT`）：
+owned window 永远压在 owner 之上，任务栏抬自己时会把我们一起抬上去，关系从一开始就
+不会被破坏，不需要事后补救。配套两条兜底：
+
+- 250ms 的 z 序守护：只读 z 序链（`GetWindow(GW_HWNDPREV)`），真被盖住才
+  `SetWindowPos`；owner 掉了顺手补挂。平时一次都不动窗口。
+- 托盘的 3 秒自愈：同样改成"先判断再抬"，只在被盖住时动手，不再无条件重排。
+
+代价是 explorer 重启时 owner 被销毁会连带销毁覆盖层——托盘已经监听 `TaskbarCreated`
+并重建，正好走这条路。
+
+尺寸变化（任务栏高度、DPI、方向翻转）必须在同一帧内重画：`reposition` 会返回
+「画布尺寸变了」，调用方拿到 true 就要立刻 `draw()`，否则窗口顶着上一帧的旧表面被 DWM
+拉伸，看起来就是字被压扁的一帧。
+
 ## 数据与存储
 
 ```text

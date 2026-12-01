@@ -28,6 +28,11 @@ pub const CARD_RADIUS: f32 = 8.0;
 const TIMER_TICK: usize = 1;
 const TIMER_EDGE: usize = 2;
 const TIMER_ANIM: usize = 3;
+/// z 序守护：只读一次 z 序链，被任务栏盖住才把窗口抬回来（见 `bind_owner`）。
+/// 250ms 是不做任何绘制、不分配内存的纯读取，比采样定时器便宜两个数量级；
+/// 但足以把"万一被盖住"的可见时长压到看不出来。
+const TIMER_GUARD: usize = 4;
+const GUARD_MS: u32 = 250;
 /// 贴边隐藏的滑动帧数与帧间隔：7 帧 × 16ms ≈ 110ms，和上游的手感接近。
 const ANIM_STEPS: u8 = 7;
 const ANIM_MS: u32 = 16;
@@ -75,6 +80,8 @@ pub struct Overlay {
     pub band_rect: RECT,
     pub band_shrunk: bool,
     pub logged: bool,
+    /// z 序守护是否已经记过日志（只在第一次"真被盖住"时写一行，避免刷屏）
+    pub z_logged: bool,
     /// 贴边隐藏：吸附时的"家"位置（屏幕坐标）
     pub home: (i32, i32),
     /// 贴边隐藏的滑动动画（None = 静止）
@@ -129,17 +136,22 @@ impl Overlay {
                     zx_core::win::dpi_scale_i(CARD_RADIUS, dpi));
             }
         }
-        self.reposition(true);
+        let resized = self.reposition(true);
+        if resized { self.draw(); }
     }
 
 
-    fn reposition(&mut self, force: bool) {
-        if self.is_floating() { self.reposition_floating(force); return; }
+    /// 重定位到任务栏上。返回 true = 画布尺寸变了（调用方必须立刻重画）。
+    ///
+    /// 尺寸变了却不重画，窗口会顶着**上一帧的旧表面**被 DWM 拉伸——任务栏高度变化
+    /// （紧凑模式、DPI 切换、自动隐藏）时那一帧就是"字被压扁 / 半透明块"的来源。
+    fn reposition(&mut self, force: bool) -> bool {
+        if self.is_floating() { self.reposition_floating(force); return false; }
         let Some(tb) = zx_core::win::rect_of(self.taskbar) else {
             // 该屏的任务栏没了（拔掉显示器 / 用户在设置里关掉那屏的任务栏）→ 收起来，
             // 别把窗口留在已经不存在的位置上。
             unsafe { let _ = ShowWindow(self.hwnd, SW_HIDE); }
-            return;
+            return false;
         };
         let cfg = zx_core::cfg::cfg();
 
@@ -148,7 +160,7 @@ impl Overlay {
         if vertical_now != self.vertical {
             self.vertical = vertical_now;
             self.relayout();
-            return;
+            return true;
         }
         if self.vertical {
             let (band_w, band_x, h) = self.band_cross(&tb);
@@ -156,27 +168,32 @@ impl Overlay {
             let l = self.layout();
             let want_w = zx_core::win::dpi_scale_i(l.width.max(1.0), self.dpi);
             let want_h = zx_core::win::dpi_scale_i(l.height.max(1.0), self.dpi);
+            let mut resized = false;
             if want_w != self.phys_w || want_h != self.phys_h {
                 self.phys_w = want_w;
                 self.phys_h = want_h;
                 self.canvas.resize(self.phys_w, self.phys_h);
+                resized = true;
             }
             let (x, y) = self.anchor_vertical(&tb, band_w, band_x, &cfg);
             let _ = h;
             self.place(x, y, force);
-            return;
+            return resized;
         }
         // 横向：高度跟任务栏走
+        let mut resized = false;
         let band_h = self.band_height(&tb);
         if band_h > 0 && band_h != self.phys_h {
             self.phys_h = band_h;
             let l = self.layout();
             self.phys_w = zx_core::win::dpi_scale_i(l.width.max(1.0), self.dpi);
             self.canvas.resize(self.phys_w, self.phys_h);
+            resized = true;
         }
         self.logical_h = self.phys_h as f32 * 96.0 / self.dpi as f32;
         let (x, y) = self.anchor_horizontal(&tb, &cfg);
         self.place(x, y, force);
+        resized
     }
 
     fn place(&mut self, x: i32, y: i32, force: bool) {
@@ -691,6 +708,38 @@ impl Overlay {
         unsafe { let _ = KillTimer(self.hwnd, TIMER_ANIM); }
     }
 
+    /// 任务栏是不是压在我们上面（= 用户看到的"监视条消失"）。
+    fn covered_by_taskbar(&self) -> bool {
+        if self.is_floating() || self.taskbar.is_invalid() { return false; }
+        // 任务栏已经不存在了就别管，交给 count() 自愈去重建
+        if zx_core::win::rect_of(self.taskbar).is_none() { return false; }
+        !is_above(self.hwnd, self.taskbar)
+    }
+
+    /// z 序守护：只在真被任务栏盖住时才动窗口，平时一次 SetWindowPos 都不发。
+    ///
+    /// 这只是一个"漏网"时的兜底：正常路径靠 owner 绑定（见 [`bind_owner`]）保证
+    /// 任务栏抬自己时把我们一起抬上去。所以这里必须**先读再改**——无条件每 250ms
+    /// SetWindowPos 一次，会把合成器一直处于"有人在我头上动 z 序"的状态。
+    fn guard_top(&mut self) {
+        if self.is_floating() || self.taskbar.is_invalid() { return; }
+        // owner 掉了就补挂：Explorer 换任务栏窗口、或者别的工具动过我们的 owner，
+        // 结构关系一断，z 序就又变成"靠抢"了。
+        if zx_core::win::rect_of(self.taskbar).is_some()
+            && unsafe { GetWindow(self.hwnd, GW_OWNER).unwrap_or_default() } != self.taskbar {
+            unsafe { SetWindowLongPtrW(self.hwnd, GWLP_HWNDPARENT, self.taskbar.0 as isize); }
+        }
+        if !self.covered_by_taskbar() { return; }
+        unsafe {
+            let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+        if !self.z_logged {
+            self.z_logged = true;
+            zx_core::log::warn("覆盖层被任务栏盖住，已手动抬回（owner 绑定没生效？）");
+        }
+    }
+
     fn hit_test(&self, x: i32, y: i32) -> i32 {
         let l = self.layout();
         if l.vertical {
@@ -737,6 +786,54 @@ fn scale_rect(r: (f32, f32, f32, f32), k: f32) -> (f32, f32, f32, f32) {
     (r.0 * k, r.1 * k, r.2 * k, r.3 * k)
 }
 
+// ---------------- z 序 ----------------
+
+/// `hwnd` 是否在 `below` 上面（同一条 z 序链里）。
+///
+/// `GW_HWNDPREV` 给的是"z 序里更靠前"的那个窗口，所以从 `below` 一路往 PREV 走，
+/// 走到 `hwnd` 就是压在上面。`below` 在链尾（桌面/Progman）时很快就会 `is_invalid`，
+/// 步数上限只是防环，正常 3~10 步就够。
+fn is_above(hwnd: HWND, below: HWND) -> bool {
+    if hwnd.is_invalid() || below.is_invalid() { return false; }
+    unsafe {
+        let mut cur = GetWindow(below, GW_HWNDPREV).unwrap_or_default();
+        let mut steps = 0;
+        while !cur.is_invalid() && steps < 64 {
+            if cur == hwnd { return true; }
+            cur = GetWindow(cur, GW_HWNDPREV).unwrap_or_default();
+            steps += 1;
+        }
+    }
+    false
+}
+
+/// 把覆盖层登记成任务栏的 owned window（`GWLP_HWNDPARENT` 对顶层窗口就是 owner）。
+///
+/// **这是"操作任务栏时监视条闪一下就不见"的根因修复。**
+///
+/// 任务栏（`Shell_TrayWnd`）本身是 topmost 窗口，我们也是 topmost。同一 band 里 topmost
+/// 之间靠激活顺序排 z 序：Explorer 每次响应任务栏上的点击/切换，都会把 Shell_TrayWnd
+/// 重新插到 band 顶端，于是贴在它上面的覆盖层整体掉到它下面——条被任务栏盖住，用户看到
+/// 的就是"消失一下"。之前唯一能救的是托盘那个 3 秒自愈定时器，所以消失时长在 0~3 秒
+/// 之间随机（现场实测 150 / 1052 / 2253ms，见 examples/overlay_zprobe.rs）。
+///
+/// 而 **owned window 永远在 owner 之上**：任务栏把自己抬上去时，它的 owned 窗口跟着一起
+/// 抬，z 序关系从一开始就不会被破坏。实测（examples/zorder_probe.rs）：不挂 owner，
+/// `SetWindowPos(任务栏, HWND_TOPMOST)` 之后覆盖层立刻落到任务栏下面；挂上 owner 后连抬
+/// 两次仍稳在任务栏上方。
+///
+/// 代价：owner 被销毁会连带销毁 owned 窗口。explorer 重启时正好如此——tray 已经监听
+/// `TaskbarCreated` 并 `rebuild_overlays()`，重建时重新绑定即可。
+fn bind_owner(hwnd: HWND, taskbar: HWND) {
+    if taskbar.is_invalid() || hwnd.is_invalid() { return; }
+    unsafe {
+        let old = SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, taskbar.0 as isize);
+        let now = GetWindow(hwnd, GW_OWNER).unwrap_or_default();
+        zx_core::log::info(format!(
+            "覆盖层 {hwnd:?} 挂到任务栏 {taskbar:?}：owner 旧值={old:?}，生效={}", now == taskbar));
+    }
+}
+
 // ---------------- 窗口过程 ----------------
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -775,6 +872,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                 fx: cfg.floating_x.unwrap_or(i32::MIN), fy: cfg.floating_y.unwrap_or(i32::MIN), press: false, dock_edge: 0,
                 edge_hidden: false, fullscreen_hidden: false, grab: (0, 0),
                 band: HWND::default(), band_rect: RECT::default(), band_shrunk: false, logged: false,
+                z_logged: false,
                 home: (i32::MIN, i32::MIN),
                 anim: None,
             });
@@ -787,8 +885,16 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             let ptr = Box::into_raw(o);
             MAP.with(|m| m.borrow_mut().insert(hwnd.0 as isize, ptr));
             crate::runtime::register_snapshot_window(hwnd);
+            // 任务栏形态：把自己挂成任务栏的 owned window，任务栏抬 z 序时会带着我们一起走
+            if form == Form::Taskbar { bind_owner(hwnd, taskbar); }
             let _ = cfg;
             SetTimer(hwnd, TIMER_TICK, 1000, None);
+            // z 序守护只服务任务栏形态；悬浮卡片不贴在任务栏上，不需要白开一个定时器
+            if form == Form::Taskbar { SetTimer(hwnd, TIMER_GUARD, GUARD_MS, None); }
+            LRESULT(0)
+        }
+        WM_TIMER if w.0 == TIMER_GUARD => {
+            if let Some(o) = slot_of(hwnd).map(|p| &mut *p) { o.guard_top(); }
             LRESULT(0)
         }
         WM_TIMER if w.0 == TIMER_EDGE => {
@@ -805,7 +911,8 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                 let light = zx_core::win::taskbar_light();
                 let mut redraw = false;
                 if light != o.light_taskbar { o.light_taskbar = light; redraw = true; }
-                o.reposition(false);
+                // 尺寸变了（任务栏高度/DPI 变化）必须当帧重画，否则旧表面会被拉伸
+                if o.reposition(false) { redraw = true; }
                 let fs = window::foreground_fullscreen();
                 if o.is_floating() && zx_core::cfg::cfg().floating_fullscreen_hide() && fs != o.fullscreen_hidden {
                     o.fullscreen_hidden = fs;
@@ -1124,13 +1231,21 @@ pub fn any() -> bool { MAP.with(|m| !m.borrow().is_empty()) }
 pub fn count() -> usize { MAP.with(|m| m.borrow().len()) }
 
 /// 把覆盖层重新顶到 z 序最前（任务栏有时会把自己抬上来盖住我们）。
+///
+/// 托盘每 3 秒调一次，所以这里必须**先判断再动手**：绝大多数时候覆盖层本来就在上面
+/// （尤其挂了 owner 之后），无条件 SetWindowPos 等于每 3 秒白扰动一次合成器。
 pub fn reassert_topmost() {
     MAP.with(|m| {
         for p in m.borrow().values() {
             unsafe {
                 let o = &**p;
                 // 所贴的任务栏已经不存在了（副屏拔掉），别硬 SHOWWINDOW 把它翻出来
-                if !o.is_floating() && zx_core::win::rect_of(o.taskbar).is_none() { continue; }
+                if !o.is_floating() {
+                    if zx_core::win::rect_of(o.taskbar).is_none() { continue; }
+                    // 藏起来了（不该藏）或者被任务栏盖住了才动手；其余情况一次都别扰
+                    let hidden = !IsWindowVisible(o.hwnd).as_bool();
+                    if !hidden && !o.covered_by_taskbar() { continue; }
+                }
                 let _ = SetWindowPos(o.hwnd, HWND_TOPMOST, 0, 0, 0, 0,
                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
             }
