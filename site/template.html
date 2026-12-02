@@ -67,6 +67,7 @@ s.parentNode.insertBefore(hm, s);
       <span>驻匣</span><span class="en">ZHU XIA</span>
     </a>
     <nav aria-label="主导航">
+      <a href="#whats-new">本次更新</a>
       <a href="#demos">演示</a>
       <a href="#features">功能</a>
       <a href="#shots">界面</a>
@@ -93,6 +94,270 @@ s.parentNode.insertBefore(hm, s);
         <ul class="stats">{{STATS}}</ul>
       </div>
       {{HERO}}
+    </div>
+  </section>
+
+  <!-- 本次更新：v0.0.3 之后合入的改动。文案随版本走，所以写在模板里而不是 content.py。
+       每个 tab 面板自带可操作的演示，交互逻辑在页面底部的 IIFE 里。 -->
+  <section class="section wn" id="whats-new" aria-labelledby="wn-h">
+    <div class="wrap">
+
+      <div class="wn-head wn-reveal">
+        <div class="wn-intro">
+          <span class="wn-badge"><i></i>本次更新 · {{CHANNEL}}</span>
+          <h2 id="wn-h">这次补的，是天天要碰的那几下</h2>
+          <p class="lead">两个新模块、三处推倒重做，外加三个一直在硌人的老毛病。没有换皮肤，也没加收费项——把原来要多点两下的地方，缩成一下。</p>
+        </div>
+        <ul class="wn-metrics">
+          <li><b>2</b><span>个新模块</span><em>快速预览 · 输入法提示</em></li>
+          <li><b>3</b><span>处重做</span><em>截图 · 剪贴板 · 录屏</em></li>
+          <li><b>3</b><span>个老问题</span><em>修完的清单在下面</em></li>
+        </ul>
+      </div>
+
+      <div class="wn-body wn-reveal">
+        <div class="wn-tabs" role="tablist" aria-label="本次更新内容">
+          <button class="wn-tab on" id="wn-t-preview" role="tab" aria-selected="true" aria-controls="wn-p-preview" data-wn="preview">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12Z"/><circle cx="12" cy="12" r="3"/></svg>
+            <span><b>快速预览</b><em>新模块</em></span>
+          </button>
+          <button class="wn-tab" id="wn-t-ime" role="tab" aria-selected="false" aria-controls="wn-p-ime" data-wn="ime" tabindex="-1">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2.5" y="6" width="19" height="12" rx="2"/><path d="M6 10h1.2M9.4 10h1.2M12.8 10h1.2M16.2 10h1.2M7 14h10"/></svg>
+            <span><b>输入法提示</b><em>新模块</em></span>
+          </button>
+          <button class="wn-tab" id="wn-t-capture" role="tab" aria-selected="false" aria-controls="wn-p-capture" data-wn="capture" tabindex="-1">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 2v14a2 2 0 0 0 2 2h14"/><path d="M2 6h14a2 2 0 0 1 2 2v14"/></svg>
+            <span><b>截图</b><em>松手可调 · 二维码</em></span>
+          </button>
+          <button class="wn-tab" id="wn-t-clipboard" role="tab" aria-selected="false" aria-controls="wn-p-clipboard" data-wn="clipboard" tabindex="-1">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5.5" y="4.5" width="13" height="16" rx="2"/><path d="M9 4.5v-1h6v1M8.5 10h7M8.5 14h7M8.5 18h4"/></svg>
+            <span><b>剪贴板</b><em>格式保真 · 连续粘贴</em></span>
+          </button>
+          <button class="wn-tab" id="wn-t-record" role="tab" aria-selected="false" aria-controls="wn-p-record" data-wn="record" tabindex="-1">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><circle cx="12" cy="12" r="3" fill="currentColor" stroke="none"/></svg>
+            <span><b>录屏 / GIF</b><em>控制条 · 时间轴</em></span>
+          </button>
+        </div>
+
+        <div class="wn-stage">
+
+          <!-- 快速预览 -->
+          <article class="wn-panel on" id="wn-p-preview" role="tabpanel" aria-labelledby="wn-t-preview" data-panel="preview">
+            <div class="wn-demo pv2" id="pv2">
+              <div class="pv2-side">
+                <div class="pv2-h">桌面 / 素材</div>
+                <button class="pv2-file on" data-pv="img" data-name="cover.png"><i class="pv2-ico im"></i><span>cover.png<em>1.8 MB</em></span></button>
+                <button class="pv2-file" data-pv="pdf" data-name="Q4-报告.pdf"><i class="pv2-ico pd"></i><span>Q4-报告.pdf<em>2 页</em></span></button>
+                <button class="pv2-file" data-pv="txt" data-name="build.log"><i class="pv2-ico tx"></i><span>build.log<em>12 KB</em></span></button>
+                <button class="pv2-file" data-pv="zip" data-name="src.zip"><i class="pv2-ico zp"></i><span>src.zip<em>86 个文件</em></span></button>
+              </div>
+              <div class="pv2-main">
+                <div class="pv2-win" id="pv2-win">
+                  <div class="pv2-bar">
+                    <i></i><i></i><i></i><b id="pv2-name">cover.png</b>
+                    <button class="pv2-key" id="pv2-key" title="按空格开关预览">空格</button>
+                  </div>
+                  <div class="pv2-views">
+                    <div class="pv2-view on" data-view="img">
+                      <div class="pv2-photo"></div>
+                      <span class="pv2-zoom">滚轮缩放 · 拖动平移</span>
+                    </div>
+                    <div class="pv2-view" data-view="pdf">
+                      <div class="pv2-page"><b>Q4 报告</b><span></span><span></span><span class="w60"></span></div>
+                      <span class="pv2-zoom">← → 翻页 · 共 2 页</span>
+                    </div>
+                    <div class="pv2-view" data-view="txt">
+                      <pre class="pv2-text">12:04  build ok (2.1s)
+12:05  deploy: zhuxia.ztsite.com
+12:05  1 file changed, 42 insertions
+12:06  ready — press space to close</pre>
+                      <span class="pv2-zoom">文本可直接拖选复制</span>
+                    </div>
+                    <div class="pv2-view" data-view="zip">
+                      <ul class="pv2-zip"><li>src/</li><li>assets/</li><li>Cargo.toml</li><li>README.md</li></ul>
+                      <span class="pv2-zoom">不解压，先看目录</span>
+                    </div>
+                  </div>
+                  <div class="pv2-off" id="pv2-off"><span>按空格打开预览</span></div>
+                </div>
+              </div>
+            </div>
+            <div class="wn-copy">
+              <span class="wn-tag new">新模块</span>
+              <h3>选中文件按空格，先看一眼再决定</h3>
+              <p>图片、PDF、音视频、压缩包、文本，都不用等关联程序启动。挑素材、翻长文档、确认下载包里到底装了什么，按一下空格就够。</p>
+              <ul>
+                <li>图片滚轮缩放、拖动平移，PDF 左右翻页</li>
+                <li>音视频直接播，压缩包先看目录、不解压</li>
+                <li>文本能拖选复制，渲染全在本机完成</li>
+              </ul>
+              <p class="wn-scene"><b>用在哪</b>整理素材、翻别人发来的报告、确认下载包里有什么。</p>
+            </div>
+          </article>
+
+          <!-- 输入法提示 -->
+          <article class="wn-panel" id="wn-p-ime" role="tabpanel" aria-labelledby="wn-t-ime" data-panel="ime">
+            <div class="wn-demo ime2">
+              <div class="ime2-win">
+                <div class="ime2-bar"><b>更新说明.txt</b><span>纯文本</span></div>
+                <div class="ime2-body">
+                  <p>这次补了<span class="ime2-caret" id="ime2-caret"><span class="ime2-chip" id="ime2-chip" aria-live="polite"><b id="ime2-mode">中</b><i id="ime2-punc">，。</i><em id="ime2-caps">A</em></span></span>三个小地方，剩下的下周继续。</p>
+                  <p class="ime2-dim">写正文的时候，状态就在光标边上——不用低头看任务栏。</p>
+                </div>
+              </div>
+              <div class="ime2-ctrls">
+                <button class="mini on" data-ime="mode" aria-pressed="true">中 / 英</button>
+                <button class="mini" data-ime="punc" aria-pressed="false">全 / 半角</button>
+                <button class="mini" data-ime="caps" aria-pressed="false">Caps Lock</button>
+              </div>
+              <p class="wn-demo-note">点上面三个按钮切换状态；它只跟光标走，不抢焦点。</p>
+            </div>
+            <div class="wn-copy">
+              <span class="wn-tag new">新模块</span>
+              <h3>中英状态贴在光标边，不用低头</h3>
+              <p>中文/英文、全角/半角、标点形态、Caps Lock，四个状态常驻在输入光标旁边。远程桌面里尤其管用——远端那套输入法状态，本地任务栏根本看不见。</p>
+              <ul>
+                <li>跟随光标，不挡字、不抢焦点</li>
+                <li>四种状态实时更新，切换立刻可见</li>
+                <li>只负责显示，不接管系统输入法</li>
+              </ul>
+              <p class="wn-scene"><b>用在哪</b>写代码时误打全角标点、远程改服务器、连着写几小时文档。</p>
+            </div>
+          </article>
+
+          <!-- 截图 -->
+          <article class="wn-panel" id="wn-p-capture" role="tabpanel" aria-labelledby="wn-t-capture" data-panel="capture">
+            <div class="wn-demo cap2">
+              <div class="cap2-canvas">
+                <div class="cap2-doc">
+                  <div class="cap2-line w70"></div>
+                  <div class="cap2-line w90"></div>
+                  <div class="cap2-line w60"></div>
+                  <div class="cap2-line w80"></div>
+                </div>
+                <div class="cap2-qrbox">
+                  <span>扫码登录</span>
+                  <div class="cap2-qr" id="cap2-qr" aria-hidden="true"></div>
+                </div>
+                <div class="cap2-sel" id="cap2-sel">
+                  <i class="cap2-h nw"></i><i class="cap2-h ne"></i><i class="cap2-h sw"></i><i class="cap2-h se"></i>
+                  <em class="cap2-size" id="cap2-size">412 × 268</em>
+                </div>
+                <div class="cap2-scan" id="cap2-scan"></div>
+                <div class="cap2-toast" id="cap2-toast">已识别：ztsite.com/login?t=…</div>
+              </div>
+              <div class="cap2-ctrls">
+                <button class="mini" id="cap2-resize">松手后再调大小</button>
+                <button class="mini primary" id="cap2-parse">解析二维码</button>
+                <em id="cap2-state">选区已确定</em>
+              </div>
+            </div>
+            <div class="wn-copy">
+              <span class="wn-tag up">重做</span>
+              <h3>松手还能改，框错了不用重来</h3>
+              <p>选区松手后仍能拖手柄改大小，进编辑态可以直接裁剪。截图里出现二维码，识别出链接直接复制，不用拿手机对着屏幕扫。</p>
+              <ul>
+                <li>四角四边都能拖，尺寸跟着变</li>
+                <li>编辑态裁剪，裁完接着标注</li>
+                <li>解析结果一键复制，识别全在本地，不上传</li>
+              </ul>
+              <p class="wn-scene"><b>用在哪</b>框偏了两像素、发出去前要裁掉一块、扫截图里的登录码。</p>
+            </div>
+          </article>
+
+          <!-- 剪贴板 -->
+          <article class="wn-panel" id="wn-p-clipboard" role="tabpanel" aria-labelledby="wn-t-clipboard" data-panel="clipboard">
+            <div class="wn-demo cb2">
+              <div class="cb2-head"><span>剪贴板历史</span><em id="cb2-count">已选 2 条</em></div>
+              <div class="cb2-list" id="cb2-list">
+                <button class="cb2-item on"><b>1</b><span class="cb2-kind">文本</span><p>会议纪要：三件事，按优先级排。</p></button>
+                <button class="cb2-item on"><b>2</b><span class="cb2-kind">表格</span><p>[表格] 4 行 3 列 · 保留格式</p></button>
+                <button class="cb2-item"><b></b><span class="cb2-kind">图片</span><p>[图片] 1440×900 · 截图</p></button>
+                <button class="cb2-item"><b></b><span class="cb2-kind">链接</span><p>https://ztsite.com/nav</p></button>
+              </div>
+              <div class="cb2-foot">
+                <button class="mini primary" id="cb2-paste">按顺序粘贴</button>
+                <div class="cb2-target" id="cb2-target"><span class="cb2-ph">粘贴目标</span></div>
+              </div>
+            </div>
+            <div class="wn-copy">
+              <span class="wn-tag up">重做</span>
+              <h3>粘回去，还是原来的样子</h3>
+              <p>从 Word、Excel 复制的内容，粘贴时保留原始格式；可以一次勾多条，按勾选顺序连续粘贴。历史还能加密备份，换机器前导出一份。</p>
+              <ul>
+                <li>富文本与表格格式保真，不降级成纯文本</li>
+                <li>多选按勾选顺序连续粘贴</li>
+                <li>加密备份与分组清除：清一类，不动其它</li>
+              </ul>
+              <p class="wn-scene"><b>用在哪</b>表格搬进文档、一次贴三段代码、重装前留一份历史。</p>
+            </div>
+          </article>
+
+          <!-- 录屏 -->
+          <article class="wn-panel" id="wn-p-record" role="tabpanel" aria-labelledby="wn-t-record" data-panel="record">
+            <div class="wn-demo rec2">
+              <div class="rec2-frame" id="rec2-frame">
+                <div class="rec2-hud"><span class="rec2-dot"></span><em id="rec2-time">00:00</em></div>
+                <div class="rec2-count" id="rec2-count" aria-hidden="true"></div>
+                <div class="rec2-scene"><i></i><i></i><i></i></div>
+              </div>
+              <div class="rec2-ctl">
+                <button class="mini primary" id="rec2-go">开始录制</button>
+                <button class="mini" id="rec2-stop" disabled>停止</button>
+                <em id="rec2-hint">控制条在选区下方，不挡画面</em>
+              </div>
+              <div class="rec2-out">
+                <div class="rec2-frames" id="rec2-frames"></div>
+                <p><b id="rec2-size">—</b><span id="rec2-meta">GIF · 待录制</span></p>
+              </div>
+            </div>
+            <div class="wn-copy">
+              <span class="wn-tag up">重做</span>
+              <h3>控制条不挡画面，GIF 不再忽快忽慢</h3>
+              <p>控制条挪到选区下方，按钮放大到能点准；开录前有 3 秒大字倒计时。GIF 的帧时长按实际采样时间写，动作快慢跟录的时候一致。</p>
+              <ul>
+                <li>控制条在选区外，不压画面、不吞点击</li>
+                <li>倒计时够大，有时间把窗口摆好</li>
+                <li>时间轴修正：卡顿的地方不再突然加速</li>
+              </ul>
+              <p class="wn-scene"><b>用在哪</b>录一段操作说明、给同事演示复现步骤。</p>
+            </div>
+          </article>
+
+        </div>
+      </div>
+
+      <div class="wn-fixes wn-reveal">
+        <div class="wn-fixes-h">
+          <h3>顺手修掉的三个老毛病</h3>
+          <p>不是新功能，但每次碰到都会让人停一下。</p>
+          <a class="wn-more" href="#changelog">完整改动见更新日志 →</a>
+        </div>
+        <ol class="wn-fix-list">
+          <li class="wn-fix">
+            <span class="wn-fix-pill was">以前</span>
+            <p class="wn-was-text">点开始菜单或托盘，任务栏监视条跟着闪一下，偶尔整个人消失。</p>
+            <span class="wn-fix-arrow" aria-hidden="true">→</span>
+            <span class="wn-fix-pill now">现在</span>
+            <p class="wn-now-text">挂成任务栏的 owned window，跟着任务栏一起重排，不再被打断。</p>
+          </li>
+          <li class="wn-fix">
+            <span class="wn-fix-pill was">以前</span>
+            <p class="wn-was-text">GIF 录出来忽快忽慢，两秒的动作看着像半秒。</p>
+            <span class="wn-fix-arrow" aria-hidden="true">→</span>
+            <span class="wn-fix-pill now">现在</span>
+            <p class="wn-now-text">每帧时长按实际采样间隔写，慢的地方就慢，不再平均分配。</p>
+          </li>
+          <li class="wn-fix">
+            <span class="wn-fix-pill was">以前</span>
+            <p class="wn-was-text">录屏控制条压在选区上，小按钮点不到，字也看不清。</p>
+            <span class="wn-fix-arrow" aria-hidden="true">→</span>
+            <span class="wn-fix-pill now">现在</span>
+            <p class="wn-now-text">控制条移到选区下方，按钮加大，录制中不再误触。</p>
+          </li>
+        </ol>
+      </div>
+
     </div>
   </section>
 
@@ -1335,6 +1600,394 @@ s.parentNode.insertBefore(hm, s);
         }
       }, 160);
     });
+  }
+})();
+</script>
+
+<script>
+/* 本次更新：标签切换 + 每个面板自带的小演示。
+   全部本地逻辑，不发请求；定时器在切走时会被清掉。 */
+(function () {
+  var sec = document.getElementById('whats-new');
+  if (!sec) return;
+
+  var $ = function (id) { return document.getElementById(id); };
+  var all = function (sel, root) {
+    return [].slice.call((root || sec).querySelectorAll(sel));
+  };
+  var current = 'preview';
+  var abortRecord = function () {};
+  var stopClipboard = function () {};
+
+  /* ---------- 滚动进入：只做一次，进过就断开 ---------- */
+  if ('IntersectionObserver' in window) {
+    document.documentElement.classList.add('wn-anim');
+    var io = new IntersectionObserver(function (entries) {
+      entries.forEach(function (e) {
+        if (!e.isIntersecting) return;
+        e.target.classList.add('in');
+        io.unobserve(e.target);
+      });
+    }, { threshold: 0.08, rootMargin: '0px 0px -10% 0px' });
+    all('.wn-reveal').forEach(function (el) { io.observe(el); });
+  }
+
+  /* ---------- 标签切换 ---------- */
+  var tabs = all('.wn-tab');
+  var panels = all('.wn-panel');
+
+  function show(name, focus) {
+    // 点当前标签不再重放动画
+    if (name === current) {
+      if (focus) {
+        var cur = tabs.filter(function (x) { return x.dataset.wn === name; })[0];
+        if (cur) cur.focus();
+      }
+      return;
+    }
+    current = name;
+    tabs.forEach(function (t) {
+      var on = t.dataset.wn === name;
+      t.classList.toggle('on', on);
+      t.setAttribute('aria-selected', on ? 'true' : 'false');
+      t.tabIndex = on ? 0 : -1;
+      if (on && focus) t.focus();
+    });
+    panels.forEach(function (p) {
+      var on = p.dataset.panel === name;
+      p.classList.toggle('on', on);
+      if (!on) return;
+      // 重放一次入场动画：切回来时内容不要"啪"地出现
+      p.style.animation = 'none';
+      void p.offsetWidth;
+      p.style.animation = '';
+    });
+    if (name !== 'record') abortRecord();
+    if (name !== 'clipboard') stopClipboard();
+  }
+
+  tabs.forEach(function (t) {
+    t.addEventListener('click', function () { show(t.dataset.wn, false); });
+    t.addEventListener('keydown', function (e) {
+      var i = tabs.indexOf(t);
+      var n = null;
+      if (e.key === 'ArrowDown' || e.key === 'ArrowRight') n = (i + 1) % tabs.length;
+      else if (e.key === 'ArrowUp' || e.key === 'ArrowLeft') n = (i - 1 + tabs.length) % tabs.length;
+      else if (e.key === 'Home') n = 0;
+      else if (e.key === 'End') n = tabs.length - 1;
+      if (n === null) return;
+      e.preventDefault();
+      show(tabs[n].dataset.wn, true);
+    });
+  });
+
+  /* ---------- 1. 快速预览 ---------- */
+  var pv = $('pv2');
+  if (pv) {
+    var pvWin = $('pv2-win');
+    var pvName = $('pv2-name');
+    var pvFiles = all('.pv2-file', pv);
+    var pvViews = all('.pv2-view', pv);
+    var pvOpen = true;
+    var pvHover = false;
+
+    function setPvOpen(on) {
+      pvOpen = on;
+      pvWin.classList.toggle('off', !on);
+    }
+
+    pvFiles.forEach(function (f) {
+      f.addEventListener('click', function () {
+        pvFiles.forEach(function (x) { x.classList.toggle('on', x === f); });
+        pvViews.forEach(function (v) { v.classList.toggle('on', v.dataset.view === f.dataset.pv); });
+        pvName.textContent = f.dataset.name;
+        setPvOpen(true);
+      });
+    });
+
+    $('pv2-key').addEventListener('click', function () { setPvOpen(!pvOpen); });
+
+    pv.addEventListener('mouseenter', function () { pvHover = true; });
+    pv.addEventListener('mouseleave', function () { pvHover = false; });
+
+    // 悬停在演示上时，真按空格也能开关；焦点在按钮/输入框里就不抢
+    document.addEventListener('keydown', function (e) {
+      if (!pvHover || current !== 'preview') return;
+      if (e.key !== ' ' && e.code !== 'Space') return;
+      var tag = (e.target && e.target.tagName) || '';
+      if (/^(BUTTON|INPUT|TEXTAREA|A|SELECT)$/.test(tag)) return;
+      e.preventDefault();
+      setPvOpen(!pvOpen);
+    });
+  }
+
+  /* ---------- 2. 输入法提示 ---------- */
+  var ime = sec.querySelector('.ime2');
+  if (ime) {
+    var imeChip = $('ime2-chip');
+    var imeMode = $('ime2-mode');
+    var imePunc = $('ime2-punc');
+    var imeCaps = $('ime2-caps');
+    var IME = { mode: false, punc: false, caps: false };
+
+    all('[data-ime]', ime).forEach(function (b) {
+      b.addEventListener('click', function () {
+        var k = b.dataset.ime;
+        IME[k] = !IME[k];
+        b.classList.toggle('on', IME[k]);
+        b.setAttribute('aria-pressed', IME[k] ? 'true' : 'false');
+        if (k === 'mode') {
+          imeMode.textContent = IME.mode ? '英' : '中';
+          imeChip.classList.toggle('en', IME.mode);
+        } else if (k === 'punc') {
+          imePunc.textContent = IME.punc ? ',.' : '，。';
+        } else {
+          imeCaps.classList.toggle('on', IME.caps);
+        }
+      });
+    });
+  }
+
+  /* ---------- 3. 截图：调选区 + 解析二维码 ---------- */
+  var cap = sec.querySelector('.cap2');
+  if (cap) {
+    var capSel = $('cap2-sel');
+    var capSize = $('cap2-size');
+    var capState = $('cap2-state');
+    var capToast = $('cap2-toast');
+    var capScan = $('cap2-scan');
+
+    $('cap2-resize').addEventListener('click', function () {
+      var wide = capSel.classList.toggle('wide');
+      capSize.textContent = wide ? '520 × 268' : '412 × 268';
+      capState.textContent = wide ? '拖过手柄 · 520 × 268' : '选区已确定 · 412 × 268';
+    });
+
+    $('cap2-parse').addEventListener('click', function () {
+      capScan.classList.remove('run');
+      void capScan.offsetWidth;
+      capScan.classList.add('run');
+      capToast.classList.remove('on');
+      clearTimeout(cap.t);
+      clearTimeout(cap.hide);
+      cap.t = setTimeout(function () {
+        capToast.classList.add('on');
+        capState.textContent = '二维码已解析 · 可复制';
+        cap.hide = setTimeout(function () { capToast.classList.remove('on'); }, 2600);
+      }, 620);
+    });
+
+    // 画一个像样的二维码：三个定位块 + 伪随机码点，纯 DOM，不用图片
+    (function buildQr() {
+      var box = $('cap2-qr');
+      if (!box) return;
+      var n = 13;
+      var seed = 21;
+      function rnd() {
+        seed = (seed * 1103515245 + 12345) % 2147483648;
+        return seed / 2147483648;
+      }
+      function finder(x, y) {
+        var inBox = (x < 4 && y < 4) || (x > n - 5 && y < 4) || (x < 4 && y > n - 5);
+        if (!inBox) return null;
+        var lx = x < 4 ? x : x - (n - 4);
+        var ly = y < 4 ? y : y - (n - 4);
+        var ring = lx === 0 || lx === 3 || ly === 0 || ly === 3;
+        return ring || (lx > 0 && lx < 3 && ly > 0 && ly < 3);
+      }
+      var html = '';
+      for (var y = 0; y < n; y++) {
+        for (var x = 0; x < n; x++) {
+          var f = finder(x, y);
+          var on = f === null ? rnd() > 0.52 : f;
+          html += '<i class="' + (on ? '' : 'off') + '"></i>';
+        }
+      }
+      box.innerHTML = html;
+    })();
+  }
+
+  /* ---------- 4. 剪贴板：勾选顺序 + 连续粘贴 ---------- */
+  var cb = sec.querySelector('.cb2');
+  if (cb) {
+    var cbItems = all('.cb2-item', cb);
+    var cbCount = $('cb2-count');
+    var cbTarget = $('cb2-target');
+    var cbPaste = $('cb2-paste');
+
+    function renumber() {
+      var n = 0;
+      cbItems.forEach(function (it) {
+        var badge = it.querySelector('b');
+        if (it.classList.contains('on')) badge.textContent = ++n;
+        else badge.textContent = '';
+      });
+      cbCount.textContent = n ? '已选 ' + n + ' 条' : '未选';
+      return n;
+    }
+
+    cbItems.forEach(function (it) {
+      it.addEventListener('click', function () {
+        it.classList.toggle('on');
+        renumber();
+      });
+    });
+
+    var cbTimers = [];
+
+    // 连点两次会跑出两条队列、内容重复；用禁用态把这一小段时间锁住
+    stopClipboard = function () {
+      var pending = cbTimers.length > 0;
+      cbTimers.forEach(clearTimeout);
+      cbTimers = [];
+      cbPaste.disabled = false;
+      cbPaste.textContent = '按顺序粘贴';
+      // 粘到一半被切走：把半截结果收回，别让回来后看到"多了两行"
+      if (pending) cbTarget.innerHTML = '<span class="cb2-ph">粘贴目标</span>';
+    };
+
+    cbPaste.addEventListener('click', function () {
+      if (cbPaste.disabled) return;
+      var picked = cbItems.filter(function (it) { return it.classList.contains('on'); });
+      cbTarget.innerHTML = '';
+      if (!picked.length) {
+        cbTarget.innerHTML = '<span class="cb2-ph">先勾几条历史</span>';
+        return;
+      }
+      cbPaste.disabled = true;
+      cbPaste.textContent = '粘贴中…';
+      picked.forEach(function (it, i) {
+        cbTimers.push(setTimeout(function () {
+          var p = document.createElement('p');
+          var kind = it.querySelector('.cb2-kind').textContent;
+          p.innerHTML = '<b>' + kind + '</b>';
+          p.appendChild(document.createTextNode(it.querySelector('p').textContent));
+          cbTarget.appendChild(p);
+          cbTarget.scrollTop = cbTarget.scrollHeight;
+        }, i * 280));
+      });
+      cbTimers.push(setTimeout(function () {
+        cbPaste.disabled = false;
+        cbPaste.textContent = '已按顺序粘贴';
+        cbTimers = [];
+        setTimeout(function () {
+          if (!cbPaste.disabled) cbPaste.textContent = '按顺序粘贴';
+        }, 1200);
+      }, picked.length * 280 + 200));
+    });
+
+    renumber();
+  }
+
+  /* ---------- 5. 录屏：倒计时、计时、GIF 时间轴 ---------- */
+  var rec = sec.querySelector('.rec2');
+  if (rec) {
+    var recFrame = $('rec2-frame');
+    var recTime = $('rec2-time');
+    var recCount = $('rec2-count');
+    var recGo = $('rec2-go');
+    var recStop = $('rec2-stop');
+    var recFrames = $('rec2-frames');
+    var recSize = $('rec2-size');
+    var recMeta = $('rec2-meta');
+    var recTimer = 0;
+    var countTimer = 0;
+    var recSec = 0;
+    var recording = false;
+
+    function fmt(s) {
+      var m = Math.floor(s / 60);
+      var r = s % 60;
+      return (m < 10 ? '0' : '') + m + ':' + (r < 10 ? '0' : '') + r;
+    }
+
+    function resetRec() {
+      clearInterval(recTimer);
+      clearInterval(countTimer);
+      recTimer = 0;
+      countTimer = 0;
+      recording = false;
+      recSec = 0;
+      recFrame.classList.remove('rec');
+      recCount.classList.remove('on');
+      recTime.textContent = '00:00';
+      recGo.disabled = false;
+      recGo.textContent = '开始录制';
+      recStop.disabled = true;
+      recFrames.innerHTML = '';
+      recSize.textContent = '—';
+      recMeta.textContent = 'GIF · 待录制';
+    }
+
+    // 切走面板时连倒计时一起停掉：否则面板已经隐藏，计时器还在往后跑
+    abortRecord = function () {
+      if (!recording && !countTimer) return;
+      resetRec();
+    };
+
+    function startRec() {
+      recording = true;
+      recSec = 0;
+      recFrame.classList.add('rec');
+      recGo.disabled = true;
+      recStop.disabled = false;
+      recTime.textContent = '00:00';
+      recMeta.textContent = 'GIF · 录制中';
+      recTimer = setInterval(function () {
+        recSec++;
+        recTime.textContent = fmt(recSec);
+      }, 1000);
+    }
+
+    function finishRec() {
+      recording = false;
+      clearInterval(recTimer);
+      recFrame.classList.remove('rec');
+      recGo.disabled = false;
+      recGo.textContent = '重录';
+      recStop.disabled = true;
+
+      var secs = Math.max(1, recSec);
+      // 帧条宽度故意不等：GIF 的每帧时长按真实采样间隔写，不再平均分配
+      var html = '';
+      for (var i = 0; i < 14; i++) {
+        var grow = i === 6 ? 2.6 : 0.45 + Math.random() * 1.15;
+        var h = 30 + Math.round(Math.random() * 62);
+        html += '<i class="' + (i === 6 ? 'hot' : '') + '" style="flex-grow:' +
+          grow.toFixed(2) + ';height:' + h + '%"></i>';
+      }
+      recFrames.innerHTML = html;
+      recTime.textContent = fmt(secs);
+      recSize.textContent = Math.max(220, secs * 168) + ' KB';
+      recMeta.textContent = 'GIF · ' + secs + ' 秒 · 最长帧按实际停顿写';
+    }
+
+    recGo.addEventListener('click', function () {
+      if (recording) return;
+      resetRec();
+      recGo.disabled = true;
+      var n = 3;
+      recCount.textContent = n;
+      recCount.classList.remove('on');
+      void recCount.offsetWidth;
+      recCount.classList.add('on');
+      countTimer = setInterval(function () {
+        n--;
+        if (n > 0) {
+          recCount.textContent = n;
+          recCount.classList.remove('on');
+          void recCount.offsetWidth;
+          recCount.classList.add('on');
+          return;
+        }
+        clearInterval(countTimer);
+        countTimer = 0;
+        recCount.classList.remove('on');
+        startRec();
+      }, 750);
+    });
+
+    recStop.addEventListener('click', finishRec);
   }
 })();
 </script>
