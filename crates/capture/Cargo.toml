@@ -8,6 +8,10 @@ license.workspace = true
 zx-core.workspace = true
 zx-ui.workspace = true
 serde.workspace = true
+# 二维码解码：纯 Rust，不联网。只用到 image 的 GrayImage，不引任何编解码器。
+rqrr = "0.11"
+image = { version = "0.25", default-features = false }
+
 # GIF 容器 + LZW。默认 feature 会带 color_quant（NeuQuant），我们用自写的中位切分，
 # 用不上它，关掉能少编一个 crate。（若某些 API 需要默认 feature，去掉 default-features 即可。）
 gif = { version = "0.14", default-features = false, features = ["std"] }
@@ -54,3 +58,9 @@ features = [
   "Win32_Storage_FileSystem",
   "Win32_Networking_WinHttp",
 ]
+
+[dev-dependencies]
+# 只用来自检：读 site/pay/*.png、testdata/gzh82.png 核对二维码解码，不进正式二进制。
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+qrcode = "0.14"
+

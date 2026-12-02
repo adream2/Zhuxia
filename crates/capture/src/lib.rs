@@ -22,6 +22,7 @@ pub mod picker;
 pub mod pin;
 pub mod ppocr;
 pub mod prompt;
+pub mod qr;
 pub mod record;
 pub mod screen;
 pub mod stitch;

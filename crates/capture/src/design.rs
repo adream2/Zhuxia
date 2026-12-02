@@ -288,6 +288,8 @@ pub enum Icon {
     Sparkles,
     ImagePlus,
     ScanText,
+    QrCode,
+    Crop,
     UnfoldVertical,
     Record,
     Gif,
@@ -461,6 +463,22 @@ pub fn draw_icon(cv: &mut Canvas, icon: Icon, cx: f32, cy: f32, size: f32, color
             stroke(cv, at(7.0, 9.0), at(17.0, 9.0), w, color);
             stroke(cv, at(7.0, 12.0), at(17.0, 12.0), w, color);
             stroke(cv, at(7.0, 15.0), at(13.0, 15.0), w, color);
+        }
+        Icon::QrCode => {
+            // 三个定位方块 + 右下三个数据点：一眼就是二维码
+            for (gx, gy) in [(3.6, 3.6), (15.4, 3.6), (3.6, 15.4)] {
+                let (x, y) = at(gx, gy);
+                cv.stroke_round(x, y, 5.0 * k, 5.0 * k, 1.2 * k, w, color);
+            }
+            for (gx, gy) in [(15.0, 15.0), (19.2, 15.0), (15.0, 19.2)] {
+                let (x, y) = at(gx, gy);
+                cv.fill_rect(x, y, 2.0 * k, 2.0 * k, color);
+            }
+        }
+        Icon::Crop => {
+            // 经典裁切符：两条 L 形折线交叠
+            path(cv, &[at(6.5, 2.5), at(6.5, 17.5), at(21.5, 17.5)]);
+            path(cv, &[at(2.5, 6.5), at(17.5, 6.5), at(17.5, 21.5)]);
         }
         Icon::UnfoldVertical => {
             path(cv, &[at(8.0, 9.0), at(12.0, 5.0), at(16.0, 9.0)]);

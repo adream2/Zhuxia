@@ -18,7 +18,7 @@
 //! 拼接要显示一张不存在于屏幕上的合成图，长截图要显示一张几千像素高的图。
 
 use std::cell::Cell;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
@@ -34,6 +34,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_DELETE, VK_DOWN,
     VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
 };
+use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use zx_core::RecordFormat;
 use zx_ui::window::{create_window, register_class};
@@ -46,6 +47,7 @@ use crate::ocr;
 use crate::output;
 use crate::picker;
 use crate::pin;
+use crate::qr;
 use crate::record;
 use crate::screen::{self, Frame};
 use crate::stitch;
@@ -60,6 +62,8 @@ const WM_TEXT_COMMIT: u32 = WM_APP + 81;
 const WM_TEXT_CANCEL: u32 = WM_APP + 82;
 /// UIA 元素快照到位（后台线程通知覆盖层重画一次）
 const WM_ELEMS_READY: u32 = WM_APP + 84;
+/// 二维码解析完成（后台线程把结果放进 QR_RESULT，再投这条消息）
+const WM_QR_READY: u32 = WM_APP + 85;
 pub const WM_STYLE_CHANGED: u32 = WM_APP + 83;
 
 const BG_DIM: u32 = 0x9900_0000;
@@ -121,6 +125,32 @@ enum Pick {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Handle { N, S, E, W, NW, NE, SW, SE, Move }
 
+/// 一个矩形 (x, y, w, h)，图坐标（px）。
+type CropRect = (f32, f32, f32, f32);
+
+/// 正在拖裁剪框：手柄 / 按下点（屏幕坐标） / 按下时的框。
+type CropDrag = (Handle, (i32, i32), CropRect);
+
+/// 编辑态的裁剪框。坐标是**图坐标**（px），和标注同一套；显示时乘 `doc_scale`。
+#[derive(Clone, Copy)]
+struct CropSt {
+    r: CropRect,
+    drag: Option<CropDrag>,
+}
+
+/// 二维码解析结果面板。
+struct QrPanel {
+    texts: Vec<String>,
+    /// 正文按当前缩放折好行存这儿：`paint` 每次鼠标移动都会跑，
+    /// 每帧按字符调 `measure` 折一次 600 字的长文本会明显卡。
+    lines: Vec<String>,
+    /// 刚复制过的短暂反馈
+    copied: Option<Instant>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QrBtn { Copy, Open, Close }
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Act {
     Tool(Tool),
@@ -128,9 +158,18 @@ enum Act {
     Redo,
     /// 当前颜色：点开 8 色板
     ColorPick,
+    /// 选区 → 编辑态（松手后停留在可调整选区，靠它进标注）
+    Annotate,
+    /// 编辑态：裁掉图的多余部分
+    Crop,
+    /// 裁剪框上用
+    CropApply,
+    CropCancel,
     Beautify,
     Stitch,
     Ocr,
+    /// 解析选区/图里的二维码
+    Qr,
     /// 长截图（滚动拼接）
     Long,
     /// 录屏：按设置里的格式（视频 / GIF）
@@ -224,6 +263,18 @@ struct Ov {
     elems: Arc<Mutex<Vec<Element>>>,
     /// 刚刚复制过的颜色值（放大镜信息条上闪一下，1 秒后自动消失）
     color_flash: Option<String>,
+    /// 编辑态裁剪（None = 不在裁剪模式）
+    crop: Option<CropSt>,
+    /// 这张图是从屏幕哪个矩形裁的：Esc 退回改框再进来时，标注要按原点差平移
+    doc_sel: RECT,
+    /// 二维码结果面板
+    qr: Option<QrPanel>,
+    /// 后台正在解析（这期间的重复触发直接忽略）
+    qr_busy: bool,
+    /// 面板按钮命中区（每帧重算）
+    qr_hits: Vec<(RECT, QrBtn)>,
+    /// 一次性提示，2 秒后自动消失
+    toast: Option<(String, Instant)>,
     /// 本次会话的设计 token（读注册表取浅色/深色，每帧查太贵，开会话时定一次）
     tk: Tokens,
 }
@@ -253,6 +304,19 @@ static PENDING_RECORD: OnceLock<std::sync::Mutex<Option<PendingRecord>>> = OnceL
 fn pending_record() -> &'static std::sync::Mutex<Option<PendingRecord>> {
     PENDING_RECORD.get_or_init(|| std::sync::Mutex::new(None))
 }
+
+/// 二维码后台解析的交接槽。大图一遍要几百毫秒，压着消息循环会让覆盖层像卡死，
+/// 所以解码丢到线程里，结果放这里，再用 `WM_QR_READY` 叫覆盖层取。
+type QrResult = Result<Vec<String>, String>;
+static QR_RESULT: OnceLock<std::sync::Mutex<Option<QrResult>>> = OnceLock::new();
+
+fn qr_result() -> &'static std::sync::Mutex<Option<QrResult>> {
+    QR_RESULT.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// 每次发起解析 +1。后台线程醒来发现世代变了就丢弃自己的结果：
+/// 覆盖层可能已经关掉、重开，甚至已经发起了新的一次解析。
+static QR_GEN: AtomicU64 = AtomicU64::new(0);
 
 fn with_ov<R>(f: impl FnOnce(&mut Ov) -> R) -> Option<R> {
     OV.with(|c| {
@@ -329,6 +393,9 @@ fn spawn_overlay(frame: Option<Frame>, doc: Option<Canvas>, hidden: Vec<HWND>,
     // UIA 元素快照得赶在覆盖层出现之前把目标窗口句柄定下来：覆盖层一旦显示，
     // 它就是前台窗口，再查就查到自己头上了。真正的遍历丢给后台线程，不拖慢选区。
     let pending = start_element_snapshot(stage == Stage::Choosing);
+    // 新会话：上一轮还在跑的解析结果一律作废（槽位也清掉）
+    QR_GEN.fetch_add(1, Ordering::SeqCst);
+    *qr_result().lock().unwrap_or_else(|p| p.into_inner()) = None;
     let Some(hwnd) = create_window(CLASS, "驻匣 · 截图", WS_POPUP,
                                    WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW, vw, vh) else {
         zx_core::log::warn("截图失败：选区窗口创建失败");
@@ -392,6 +459,12 @@ fn spawn_overlay(frame: Option<Frame>, doc: Option<Canvas>, hidden: Vec<HWND>,
         elements_on: c.detect_window,
         elems: pending.slot,
         color_flash: None,
+        crop: None,
+        doc_sel: RECT { left: 0, top: 0, right: 0, bottom: 0 },
+        qr: None,
+        qr_busy: false,
+        qr_hits: Vec::new(),
+        toast: None,
         tk: design::tokens(),
     });
     let mut pt = POINT::default();
@@ -460,6 +533,43 @@ fn spawn_overlay(frame: Option<Frame>, doc: Option<Canvas>, hidden: Vec<HWND>,
             if std::env::var("ZHUXIA_CAPTURE_SELFTEST_STYLEPANEL").ok().as_deref() == Some("1") {
                 o.open_style();
             }
+        });
+    }
+    // 自检钩子：直接摆出「松手后的可调整选区 / 裁剪模式 / 二维码面板」，用来核对排版。
+    if let Ok(stage) = std::env::var("ZHUXIA_CAPTURE_SELFTEST_STAGE") {
+        with_ov(|o| {
+            if o.frame.is_none() {
+                return;
+            }
+            let w = (o.vw as f32 * 0.55) as i32;
+            let h = (o.vh as f32 * 0.5) as i32;
+            let left = o.vx + (o.vw - w) / 2;
+            let top = o.vy + (o.vh - h) / 2;
+            let rect = RECT { left, top, right: left + w, bottom: top + h };
+            match stage.as_str() {
+                "selected" => {
+                    o.sel = rect;
+                    o.doc_sel = rect;
+                    o.stage = Stage::Selected;
+                }
+                "crop" => {
+                    o.sel = rect;
+                    o.enter_editing(rect);
+                    o.enter_crop();
+                }
+                "toast" => {
+                    o.toast_for("正在解析二维码…", 15_000);
+                }
+                "qr" => {
+                    o.sel = rect;
+                    o.enter_editing(rect);
+                    let texts = vec!["https://qr.alipay.com/fkx1996758bt6m385z".into()];
+                    let lines = o.qr_lines(&texts);
+                    o.qr = Some(QrPanel { texts, lines, copied: None });
+                }
+                _ => {}
+            }
+            o.paint();
         });
     }
     if let Ok(v) = std::env::var("ZHUXIA_CAPTURE_SELFTEST_UI") {
@@ -672,11 +782,20 @@ impl Ov {
     fn enter_editing(&mut self, rect: RECT) {
         let Some(frame) = self.frame.as_ref() else { return };
         let Some(doc) = output::crop(frame, rect) else { return };
+        // 从编辑态 Esc 退回、改完框再进来：图会按新选区重裁，标注坐标是相对图原点的，
+        // 原点挪了多少就得反向平移多少，否则标注会整体错位（用户只会觉得"标注飘了"）。
+        if self.doc.is_some() {
+            let (dx, dy) = (rect.left - self.doc_sel.left, rect.top - self.doc_sel.top);
+            self.shift_annos(-dx, -dy);
+        }
         self.sel = rect;
+        self.doc_sel = rect;
         self.doc = Some(doc);
         self.stage = Stage::Editing;
         self.selected = None;
         self.drawing = None;
+        self.crop = None;
+        self.invalidate_qr();
         self.layout_doc(false);
         self.trace_stage("编辑态就绪");
     }
@@ -800,6 +919,7 @@ impl Ov {
         self.toolbar.clear();
         self.chips.clear();
         self.palette.clear();
+        self.qr_hits.clear();
 
         match self.stage {
             Stage::Choosing | Stage::Dragging | Stage::Selected => self.paint_select(s),
@@ -808,6 +928,9 @@ impl Ov {
 
         if self.mode == Mode::Long {
             self.paint_long_badge(s);
+        }
+        if self.toast.is_some() {
+            self.paint_toast(s);
         }
 
         self.canvas.present(self.hwnd, self.vx, self.vy);
@@ -995,7 +1118,11 @@ impl Ov {
             );
         }
 
-        if self.stage == Stage::Choosing {
+        if self.stage == Stage::Selected {
+            self.paint_selbar(s);
+        }
+
+        if matches!(self.stage, Stage::Choosing | Stage::Selected) {
             self.paint_hint(s);
         }
     }
@@ -1036,7 +1163,16 @@ impl Ov {
             1.0 * s,
             0x40FFFFFF,
         );
-        self.paint_toolbar(s);
+        if self.crop.is_some() {
+            self.paint_crop(s);
+            self.paint_cropbar(s);
+        } else if self.qr.is_none() {
+            // 裁剪和二维码结果各有自己的操作条：主工具条让位，否则两层叠在同一个位置
+            self.paint_toolbar(s);
+        }
+        if self.qr.is_some() {
+            self.paint_qr(s);
+        }
     }
 
     fn paint_long_badge(&mut self, s: f32) {
@@ -1072,7 +1208,7 @@ impl Ov {
                 stitch::count()
             ),
             _ if self.stage == Stage::Selected => format!(
-                "拖动调整 · 方向键微调 · Enter 标注 · Ctrl+L 长截图{pick} · Esc 返回"
+                "拖边角改大小 · 拖选区移动 · 方向键微调 · Enter 标注 · Ctrl+C 复制 · Esc 取消{pick}"
             ),
             _ if self.chain.is_empty() => {
                 format!("拖动框选区域 · 单击控件{pick} · Esc 退出")
@@ -1206,9 +1342,11 @@ impl Ov {
 
         let recording = crate::cfg().record.enabled;
         for act in [
+            Act::Crop,
             Act::Beautify,
             Act::Stitch,
             Act::Ocr,
+            Act::Qr,
             Act::Long,
             Act::RecordGif,
             Act::Record,
@@ -1261,7 +1399,6 @@ impl Ov {
         let ts = (total_h / (BAR_H * s)).clamp(0.0, 1.0);
         let s2 = s * ts;
         let pad = BAR_PAD * s * ts;
-        let bh = BTN * s * ts;
 
         let r = self.doc_rect();
         let max_x = self.vw as f32 - total_w - 6.0 * s;
@@ -1286,20 +1423,44 @@ impl Ov {
             s2,
         );
 
+        let hovered = self.paint_row(&slots, sx, sy, total_h, pad, gap, s2);
+
+        if self.color_open {
+            self.paint_palette(sx, sy, total_w, s);
+        }
+        if let Some((rc, act)) = hovered {
+            self.paint_tip(rc, act, sy, sy + total_h, s);
+        }
+    }
+
+    /// 横排画一组槽位，返回鼠标压着的那个（用来弹提示）。
+    /// 位置、内边距、间距都由调用方算好——工具条和选区操作条共用这一套。
+    #[allow(clippy::too_many_arguments)]
+    fn paint_row(
+        &mut self,
+        slots: &[Slot],
+        sx: f32,
+        sy: f32,
+        total_h: f32,
+        pad: f32,
+        gap: f32,
+        s: f32,
+    ) -> Option<(RECT, Act)> {
+        let bh = BTN * s;
         let mut x = sx + pad;
         let mut hovered: Option<(RECT, Act)> = None;
-        for slot in &slots {
+        for slot in slots {
             match slot {
                 Slot::Sep => {
                     design::divider(
                         &mut self.canvas,
-                        x + SEP_W * s2 / 2.0,
-                        sy + (total_h - 20.0 * s2) / 2.0,
-                        20.0 * s2,
-                        &t,
-                        s2,
+                        x + SEP_W * s / 2.0,
+                        sy + (total_h - 20.0 * s) / 2.0,
+                        20.0 * s,
+                        &self.tk,
+                        s,
                     );
-                    x += SEP_W * s2 + gap;
+                    x += SEP_W * s + gap;
                 }
                 Slot::Btn(act, w) => {
                     let rc = RECT {
@@ -1312,12 +1473,12 @@ impl Ov {
                     if inside {
                         hovered = Some((rc, *act));
                     }
-                    self.paint_slot(*act, x, sy + (total_h - bh) / 2.0, *w, bh, s2, inside);
+                    self.paint_slot(*act, x, sy + (total_h - bh) / 2.0, *w, bh, s, inside, false);
                     self.toolbar.push((rc, *act));
                     x += w + gap;
                 }
                 Slot::Primary(act, w) => {
-                    let ph = (PRIMARY_H * s2).min(total_h - 2.0 * pad);
+                    let ph = (PRIMARY_H * s).min(total_h - 2.0 * pad);
                     let py = sy + (total_h - ph) / 2.0;
                     let rc = RECT {
                         left: (x + self.vx as f32) as i32,
@@ -1329,44 +1490,361 @@ impl Ov {
                     if inside {
                         hovered = Some((rc, *act));
                     }
-                    self.paint_slot(*act, x, py, *w, ph, s2, inside);
+                    self.paint_slot(*act, x, py, *w, ph, s, inside, true);
                     self.toolbar.push((rc, *act));
                     x += w + gap;
                 }
             }
         }
+        hovered
+    }
 
-        if self.color_open {
-            self.paint_palette(sx, sy, total_w, s);
-        }
+    /// 主操作按钮的宽度（图标 + 6px + 文字 + 左右内边距）。
+    fn primary_w(&mut self, label: &str, s: f32) -> f32 {
+        PRIMARY_PAD * 2.0 * s
+            + 15.0 * s
+            + 6.0 * s
+            + design::measure(&mut self.canvas, label, 12.5 * s, 600)
+    }
+
+    /// 浮在某个矩形下方（放不下就上方居中）的一排按钮。
+    /// 工具条、选区操作条、裁剪条共用；命中区进 `self.toolbar`，
+    /// 所以 `over_ui`、按下判定、光标手型都不需要另开一套。
+    fn paint_bar(&mut self, slots: &[Slot], anchor: RECT, s: f32) {
+        let t = self.tk;
+        let total_w = slots
+            .iter()
+            .map(|slot| match slot {
+                Slot::Btn(_, w) | Slot::Primary(_, w) => *w,
+                Slot::Sep => SEP_W * s,
+            })
+            .sum::<f32>()
+            + GAP * (slots.len() as f32 - 1.0)
+            + BAR_PAD * 2.0 * s;
+        let total_h = BAR_H * s;
+        let max_x = (self.vw as f32 - total_w - 6.0 * s).max(6.0 * s);
+        let sx = (((anchor.left + anchor.right) as f32 / 2.0 - total_w / 2.0) - self.vx as f32)
+            .clamp(6.0 * s, max_x);
+        let below = (anchor.bottom - self.vy) as f32 + 8.0 * s;
+        let sy = if below + total_h + 8.0 * s < self.vh as f32 {
+            below
+        } else {
+            ((anchor.top - self.vy) as f32 - total_h - 8.0 * s).max(6.0 * s)
+        };
+        design::floating_panel(
+            &mut self.canvas,
+            design::Rect::new(sx, sy, total_w, total_h, 12.0 * s),
+            &t,
+            s,
+        );
+        let hovered = self.paint_row(slots, sx, sy, total_h, BAR_PAD * s, GAP * s, s);
         if let Some((rc, act)) = hovered {
             self.paint_tip(rc, act, sy, sy + total_h, s);
         }
     }
 
+    /// 选区阶段的操作条（松手后就停在这一步）：左「标注」、右「保存 / 复制 / 取消」。
+    fn paint_selbar(&mut self, s: f32) {
+        let bh = BTN * s;
+        let w = self.primary_w("标注", s);
+        let slots = [
+            Slot::Primary(Act::Annotate, w),
+            Slot::Sep,
+            Slot::Btn(Act::Save, bh),
+            Slot::Btn(Act::Copy, bh),
+            Slot::Sep,
+            Slot::Btn(Act::Cancel, bh),
+        ];
+        let sel = self.sel;
+        self.paint_bar(&slots, sel, s);
+    }
+
+    /// 裁剪模式的遮罩、三分线、手柄和尺寸条。
+    fn paint_crop(&mut self, s: f32) {
+        let Some(scr) = self.crop_screen() else { return };
+        let r = self.doc_rect;
+        let (l, t) = ((scr.left - self.vx) as f32, (scr.top - self.vy) as f32);
+        let (rr, b) = ((scr.right - self.vx) as f32, (scr.bottom - self.vy) as f32);
+        let (dl, dt) = ((r.left - self.vx) as f32, (r.top - self.vy) as f32);
+        let (dr, db) = ((r.right - self.vx) as f32, (r.bottom - self.vy) as f32);
+        // 只压暗图内、框外的部分：图外已经由 paint_edit 的 dim_outside 压过了
+        self.canvas.fill_rect(dl, dt, dr - dl, (t - dt).max(0.0), BG_DIM);
+        self.canvas.fill_rect(dl, b, dr - dl, (db - b).max(0.0), BG_DIM);
+        self.canvas.fill_rect(dl, t, (l - dl).max(0.0), (b - t).max(0.0), BG_DIM);
+        self.canvas.fill_rect(rr, t, (dr - rr).max(0.0), (b - t).max(0.0), BG_DIM);
+
+        self.canvas.stroke_round(
+            l - 1.0 * s,
+            t - 1.0 * s,
+            rr - l + 2.0 * s,
+            b - t + 2.0 * s,
+            0.0,
+            3.0 * s,
+            0x66000000,
+        );
+        self.canvas.stroke_round(l, t, rr - l, b - t, 0.0, 1.5 * s, 0xFFFFFFFF);
+        // 三分线：构图时对齐用得着。白线在浅色页面上看不见、黑线在深色图上看不见，
+        // 所以每条都画两层（深色打底 + 白色压在中间）。
+        for i in 1..3 {
+            let i = i as f32 / 3.0;
+            let x = l + (rr - l) * i;
+            let y = t + (b - t) * i;
+            self.canvas.fill_rect(x - 1.0 * s, t, 2.5 * s, b - t, 0x40000000);
+            self.canvas.fill_rect(l, y - 1.0 * s, rr - l, 2.5 * s, 0x40000000);
+            self.canvas.fill_rect(x, t, 1.0 * s, b - t, 0x66FFFFFF);
+            self.canvas.fill_rect(l, y, rr - l, 1.0 * s, 0x66FFFFFF);
+        }
+        let hs = 6.0 * s;
+        for (hx, hy) in [
+            (l, t),
+            (l + (rr - l) / 2.0, t),
+            (rr, t),
+            (l, t + (b - t) / 2.0),
+            (rr, t + (b - t) / 2.0),
+            (l, b),
+            (l + (rr - l) / 2.0, b),
+            (rr, b),
+        ] {
+            self.canvas.fill_rect(hx - hs / 2.0, hy - hs / 2.0, hs, hs, 0xFFFFFFFF);
+            self.canvas.stroke_round(
+                hx - hs / 2.0,
+                hy - hs / 2.0,
+                hs,
+                hs,
+                1.0 * s,
+                (1.0 * s).max(1.0),
+                0x59000000,
+            );
+        }
+
+        // 尺寸按**图坐标**显示：用户真正关心的是裁完多少像素，不是屏幕上多少像素
+        let Some(c) = self.crop else { return };
+        let size = format!("{} × {}", c.r.2.round() as i32, c.r.3.round() as i32);
+        let tw = self.canvas.measure(&size, 11.5 * s, false) + 16.0 * s;
+        let th = 24.0 * s;
+        let tx = l.max(0.0).min(self.vw as f32 - tw - 4.0 * s);
+        let ty = if t - th - 4.0 * s > 0.0 { t - th - 4.0 * s } else { t + 4.0 * s };
+        design::bubble(&mut self.canvas, tx, ty, tw, th, &self.tk, s);
+        design::text(
+            &mut self.canvas,
+            &size,
+            tx + 8.0 * s,
+            ty,
+            tw - 16.0 * s,
+            th,
+            11.5 * s,
+            self.tk.bubble_text,
+            zx_ui::TextAlign::Near,
+            zx_ui::VAlign::Center,
+            500,
+        );
+    }
+
+    fn paint_cropbar(&mut self, s: f32) {
+        let Some(scr) = self.crop_screen() else { return };
+        let bh = BTN * s;
+        let w = self.primary_w("应用", s);
+        let slots = [
+            Slot::Primary(Act::CropApply, w),
+            Slot::Sep,
+            Slot::Btn(Act::CropCancel, bh),
+        ];
+        self.paint_bar(&slots, scr, s);
+    }
+
+    /// 面板正文折行：只在结果到达时算一次。`paint` 每次鼠标移动都会跑，
+    /// 每帧按字符 `measure` 折一次 600 字的长文本会明显卡。
+    fn qr_lines(&mut self, texts: &[String]) -> Vec<String> {
+        let s = self.scale();
+        let mut body: String = texts.join("\n");
+        // 二维码内容最长 2KB：先截断，再折行，面板才不会被撑爆
+        if body.chars().count() > 600 {
+            body = body.chars().take(600).collect::<String>() + "…";
+        }
+        let maxw = (430.0 * s).min(self.vw as f32 - 16.0 * s) - 24.0 * s;
+        wrap_text(&mut self.canvas, &body, 12.5 * s, maxw.max(80.0), 8)
+    }
+
+    /// 二维码结果面板：正文最多 8 行，下面一排动作。
+    fn paint_qr(&mut self, s: f32) {
+        // 先 take 出来：paint 要 &mut self.canvas，不能同时只读 self.qr
+        let Some(panel) = self.qr.take() else { return };
+        let texts = &panel.texts;
+        let lines = &panel.lines;
+        let copied = panel
+            .copied
+            .map(|t| t.elapsed().as_millis() < 1200)
+            .unwrap_or(false);
+        let t = self.tk;
+        let fs = 12.5 * s;
+        let pad = 12.0 * s;
+        let maxw = (430.0 * s).min(self.vw as f32 - 16.0 * s);
+        let line_h = 19.0 * s;
+        let head = 24.0 * s;
+        let footer = 34.0 * s;
+        let w = maxw;
+        let h = pad * 2.0 + head + lines.len() as f32 * line_h + footer;
+        let r = self.doc_rect;
+        let max_x = (self.vw as f32 - w - 6.0 * s).max(6.0 * s);
+        let x = (((r.left + r.right) as f32 / 2.0 - w / 2.0) - self.vx as f32)
+            .clamp(6.0 * s, max_x);
+        let below = (r.bottom - self.vy) as f32 + 8.0 * s;
+        let y = if below + h + 8.0 * s < self.vh as f32 {
+            below
+        } else {
+            ((r.top - self.vy) as f32 - h - 8.0 * s).max(6.0 * s)
+        };
+        design::floating_panel(
+            &mut self.canvas,
+            design::Rect::new(x, y, w, h, 12.0 * s),
+            &t,
+            s,
+        );
+
+        let title = if texts.len() > 1 {
+            format!("识别到 {} 个二维码", texts.len())
+        } else {
+            "二维码".to_string()
+        };
+        design::text(
+            &mut self.canvas,
+            &title,
+            x + pad,
+            y + pad,
+            w - pad * 2.0,
+            head,
+            fs,
+            t.text,
+            zx_ui::TextAlign::Near,
+            zx_ui::VAlign::Center,
+            600,
+        );
+        let mut ly = y + pad + head;
+        for line in lines {
+            design::text(
+                &mut self.canvas,
+                line,
+                x + pad,
+                ly,
+                w - pad * 2.0,
+                line_h,
+                fs,
+                t.text2,
+                zx_ui::TextAlign::Near,
+                zx_ui::VAlign::Center,
+                400,
+            );
+            ly += line_h;
+        }
+
+        let bh = 26.0 * s;
+        let by = y + h - pad - bh;
+        let mut bx = x + pad;
+        let label = if copied { "已复制" } else { "复制" };
+        let mut btns: Vec<(QrBtn, &str)> = vec![(QrBtn::Copy, label)];
+        if texts.first().map(|t| looks_url(t)).unwrap_or(false) {
+            btns.push((QrBtn::Open, "打开链接"));
+        }
+        btns.push((QrBtn::Close, "关闭"));
+        for (btn, label) in btns {
+            let bw = design::measure(&mut self.canvas, label, 12.0 * s, 600) + 24.0 * s;
+            let rc = RECT {
+                left: (bx + self.vx as f32) as i32,
+                top: (by + self.vy as f32) as i32,
+                right: (bx + bw + self.vx as f32) as i32,
+                bottom: (by + bh + self.vy as f32) as i32,
+            };
+            let hover = target::hit(&rc, self.cursor.0, self.cursor.1);
+            let primary = btn == QrBtn::Copy;
+            let bg = if primary {
+                if hover { t.primary_hover } else { t.primary }
+            } else if hover {
+                t.hover
+            } else {
+                t.raised
+            };
+            let fg = if primary { t.primary_text } else { t.text };
+            self.canvas.fill_round(bx, by, bw, bh, 8.0 * s, bg);
+            design::text(
+                &mut self.canvas,
+                label,
+                bx,
+                by,
+                bw,
+                bh,
+                12.0 * s,
+                fg,
+                zx_ui::TextAlign::Center,
+                zx_ui::VAlign::Center,
+                600,
+            );
+            self.qr_hits.push((rc, btn));
+            bx += bw + 8.0 * s;
+        }
+        self.qr = Some(panel);
+    }
+
+    /// 底部一次性提示。
+    fn paint_toast(&mut self, s: f32) {
+        let Some((text, _)) = self.toast.clone() else { return };
+        let w = (design::measure(&mut self.canvas, &text, 12.0 * s, 500) + 28.0 * s)
+            .min(self.vw as f32 - 12.0 * s);
+        let h = 30.0 * s;
+        let x = ((self.vw as f32 - w) / 2.0).max(6.0 * s);
+        // 离底边留够任务栏的高度：贴太低会被任务栏压住，也会盖住操作条的提示
+        let y = self.vh as f32 - h - 96.0 * s;
+        design::bubble(&mut self.canvas, x, y, w, h, &self.tk, s);
+        design::text(
+            &mut self.canvas,
+            &text,
+            x,
+            y,
+            w,
+            h,
+            12.0 * s,
+            self.tk.bubble_text,
+            zx_ui::TextAlign::Center,
+            zx_ui::VAlign::Center,
+            500,
+        );
+    }
+
     /// 一个工具条按钮。x/y/w/h 各自用到、且是同一块矩形，收结构体只会让内部更绕，
     /// 这里保留平铺参数。
     #[allow(clippy::too_many_arguments)]
-    fn paint_slot(&mut self, act: Act, x: f32, y: f32, w: f32, h: f32, s: f32, hover: bool) {
+    fn paint_slot(
+        &mut self,
+        act: Act,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        s: f32,
+        hover: bool,
+        primary_slot: bool,
+    ) {
         let t = self.tk;
         let active = match act {
             Act::Tool(tool) => tool == self.tool,
             Act::ColorPick => self.color_open,
             Act::Beautify => style::current().enabled,
             Act::Stitch => stitch::busy(),
+            Act::Crop => self.crop.is_some(),
             _ => false,
         };
 
-        if matches!(act, Act::Copy) {
+        // 只有 Primary 槽位才画成"图标 + 文字"的主按钮：同一个 Act 在别处
+        // 可能只是个 28px 的图标格子，套主按钮样式会挤成一个黑圆盖住邻居。
+        if let Some(label) = primary_slot.then(|| Self::primary_label(act)).flatten() {
             let bg = if hover { t.primary_hover } else { t.primary };
             self.canvas.fill_round(x, y, w, h, PRIMARY_R * s, bg);
             let fs = 12.5 * s;
             let icon = 15.0 * s;
-            let tw = design::measure(&mut self.canvas, "复制", fs, 600);
+            let tw = design::measure(&mut self.canvas, label, fs, 600);
             let left = x + (w - (icon + 6.0 * s + tw)) / 2.0;
             design::draw_icon(
                 &mut self.canvas,
-                Icon::Copy,
+                Self::icon_of(act),
                 left + icon / 2.0,
                 y + h / 2.0,
                 icon,
@@ -1375,7 +1853,7 @@ impl Ov {
             );
             design::text(
                 &mut self.canvas,
-                "复制",
+                label,
                 left + icon + 6.0 * s,
                 y,
                 tw,
@@ -1411,6 +1889,16 @@ impl Ov {
         );
     }
 
+    /// 带文字的主操作按钮：返回标签，没有就按普通图标按钮画。
+    fn primary_label(act: Act) -> Option<&'static str> {
+        match act {
+            Act::Copy => Some("复制"),
+            Act::Annotate => Some("标注"),
+            Act::CropApply => Some("应用"),
+            _ => None,
+        }
+    }
+
     fn icon_of(act: Act) -> Icon {
         match act {
             Act::Tool(Tool::Select) => Icon::Pointer,
@@ -1424,6 +1912,11 @@ impl Ov {
             Act::Tool(Tool::Text) => Icon::Type,
             Act::Tool(Tool::Counter) => Icon::Counter,
             Act::ColorPick => Icon::Droplet,
+            Act::Annotate => Icon::Pencil,
+            Act::Crop => Icon::Crop,
+            Act::CropCancel => Icon::Close,
+            Act::CropApply => Icon::Check,
+            Act::Qr => Icon::QrCode,
             Act::Undo => Icon::Undo,
             Act::Redo => Icon::Redo,
             Act::Beautify => Icon::Sparkles,
@@ -1615,6 +2108,35 @@ impl Ov {
     }
 
     // ------------------------------------------------------------ 标注
+
+    /// 原点平移：标注 + 撤销/重做栈里的快照一起挪。
+    ///
+    /// 换框、裁剪都会改变"图坐标原点"，只要漏掉历史快照，撤销一次就会看到标注
+    /// 整体偏移——这是这类坐标系设计最容易埋的雷。
+    fn shift_annos(&mut self, dx: i32, dy: i32) {
+        shift_snaps(&mut self.annos, &mut self.hist, &mut self.redo, dx, dy);
+    }
+
+    /// 图换了（重裁、裁剪、重新框选、退回选区）：在跑的二维码结果一律作废。
+    /// 只靠"结果回来时判断 stage"不够——同一编辑态里换了图，stage 仍是 Editing。
+    fn invalidate_qr(&mut self) {
+        QR_GEN.fetch_add(1, Ordering::SeqCst);
+        self.qr = None;
+        self.qr_busy = false;
+    }
+
+    /// 丢掉当前这张图及其标注/历史（重新框选、放弃时用）。
+    fn drop_image(&mut self) {
+        self.doc = None;
+        self.doc_sel = RECT::default();
+        self.annos.clear();
+        self.hist.clear();
+        self.redo.clear();
+        self.selected = None;
+        self.drawing = None;
+        self.crop = None;
+        self.invalidate_qr();
+    }
 
     fn push_hist(&mut self) {
         self.hist.push(self.annos.clone());
@@ -1828,6 +2350,10 @@ impl Ov {
         if self.frame.is_some() {
             self.stage = Stage::Selected;
             self.selected = None;
+            // 裁剪框/结果面板都是编辑态的东西，退回选区必须一起收掉，
+            // 否则在选区里点复制会把一个看不见的裁剪框应用上去
+            self.crop = None;
+            self.invalidate_qr();
             self.trace_stage("退出编辑回到选区");
             self.paint();
         } else {
@@ -1891,6 +2417,186 @@ impl Ov {
                 ocr::show(e, px, pt);
             }
         }
+    }
+
+    // ------------------------------------------------------------ 二维码
+
+    /// 解析当前图里的二维码。纯本地（`rqrr`），不联网、不上传。
+    ///
+    /// 解码丢后台线程：大图上六七遍检测要一秒上下，压着消息循环会让整个覆盖层
+    /// 像卡死（连鼠标都不动了）。主线程只做灰度转换（几十毫秒）。
+    fn do_qr(&mut self) {
+        if self.qr_busy {
+            return;
+        }
+        let Some(doc) = self.doc.take() else { return };
+        let gray = qr::gray_of(&doc);
+        let (w, h) = (doc.w, doc.h);
+        self.doc = Some(doc);
+        self.qr = None;
+        self.qr_busy = true;
+        self.toast_for("正在解析二维码…", 15_000);
+        zx_core::log::info(format!("二维码：开始解析 {w}×{h}"));
+        let gen = QR_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+        let hwnd = self.hwnd.0 as isize;
+        std::thread::spawn(move || {
+            let r = qr::decode_gray(gray);
+            // 世代对不上说明这次结果已经作废（关窗重开/又发起了新的一次），别覆盖新的
+            if QR_GEN.load(Ordering::SeqCst) != gen {
+                return;
+            }
+            *qr_result().lock().unwrap_or_else(|p| p.into_inner()) = Some(r);
+            unsafe {
+                let _ = PostMessageW(HWND(hwnd as *mut _), WM_QR_READY, WPARAM(0), LPARAM(0));
+            }
+        });
+        // 看门狗：万一后台线程没能回来（异常退出），也不能让"解析中"永远卡住
+        unsafe {
+            let _ = KillTimer(self.hwnd, 7);
+            SetTimer(self.hwnd, 7, 20_000, None);
+        }
+        self.paint();
+    }
+
+    /// 后台解析回来了（主线程上下文）。
+    fn on_qr_ready(&mut self) {
+        self.qr_busy = false;
+        let res = qr_result().lock().unwrap_or_else(|p| p.into_inner()).take();
+        unsafe {
+            let _ = KillTimer(self.hwnd, 5);
+            let _ = KillTimer(self.hwnd, 7);
+        }
+        // 解析期间用户可能 Esc 退回选区、换了图：这份结果对不上现在这张图，丢掉
+        if self.stage != Stage::Editing {
+            zx_core::log::info("二维码结果到达时已经离开编辑态，丢弃");
+            self.paint();
+            return;
+        }
+        self.toast = None;
+        match res {
+            Some(Ok(texts)) if !texts.is_empty() => {
+                let first = texts.first().map(|t| t.chars().count()).unwrap_or(0);
+                zx_core::log::info(format!("二维码：解出 {} 个（首个 {first} 字）", texts.len()));
+                let lines = self.qr_lines(&texts);
+                self.qr = Some(QrPanel { texts, lines, copied: None });
+            }
+            Some(Ok(_)) => {}
+            Some(Err(e)) => {
+                zx_core::log::warn(format!("二维码没解出来：{e}"));
+                self.toast_for(format!("二维码：{e}"), 2600);
+            }
+            None => {}
+        }
+        self.paint();
+    }
+
+    /// 一次性提示：底部弹一条，到点自己消失。
+    fn toast_for(&mut self, text: impl Into<String>, ms: u32) {
+        self.toast = Some((text.into(), Instant::now()));
+        unsafe {
+            let _ = KillTimer(self.hwnd, 5);
+            SetTimer(self.hwnd, 5, ms.max(300), None);
+        }
+    }
+
+    // ------------------------------------------------------------ 裁剪
+
+    /// 进入裁剪模式：整张图先当裁剪框，用户再往里收。
+    fn enter_crop(&mut self) {
+        let Some(doc) = &self.doc else { return };
+        let (w, h) = (doc.w as f32, doc.h as f32);
+        self.close_text(true);
+        self.color_open = false;
+        self.selected = None;
+        self.invalidate_qr();
+        self.crop = Some(CropSt { r: (0.0, 0.0, w, h), drag: None });
+        zx_core::log::info(format!("进入裁剪：{w}×{h}"));
+    }
+
+    /// 裁剪框 → 屏幕矩形（绘制和命中共用）。
+    fn crop_screen(&self) -> Option<RECT> {
+        let c = self.crop?;
+        let r = self.doc_rect;
+        let k = self.doc_scale.max(0.01);
+        let (x, y, w, h) = c.r;
+        Some(RECT {
+            left: r.left + (x * k).round() as i32,
+            top: r.top + (y * k).round() as i32,
+            right: r.left + ((x + w) * k).round() as i32,
+            bottom: r.top + ((y + h) * k).round() as i32,
+        })
+    }
+
+    /// 裁剪模式下的左键：工具条动作 → 手柄/内部拖动。返回 true 表示已消费。
+    fn press_crop(&mut self, hwnd: HWND) -> bool {
+        let Some(c) = self.crop else { return false };
+        let Some(scr) = self.crop_screen() else { return true };
+        let tol = (8.0 * self.scale()) as i32;
+        // 点在图里但不在框上：不改框。手滑一下就把调好的框弄没，比"没反应"更糟。
+        let Some(h) = handle_at(scr, self.cursor, tol) else { return true };
+        let (dw, dh) = match &self.doc {
+            Some(d) => (d.w as f32, d.h as f32),
+            None => return true,
+        };
+        // 框还是整图（一次都没收过）时，在图里按下 = 从这一点拉一个新框，
+        // 比"只能拽边"顺手；收过之后内部按下才是平移。
+        let fresh = c.r.0 <= 0.5 && c.r.1 <= 0.5 && c.r.2 + 0.5 >= dw && c.r.3 + 0.5 >= dh;
+        let (handle, orig) = if h == Handle::Move && fresh {
+            let (lx, ly) = self.to_doc_clamped(self.cursor.0, self.cursor.1);
+            (Handle::SE, (lx, ly, 0.0, 0.0))
+        } else {
+            (h, c.r)
+        };
+        unsafe {
+            SetCapture(hwnd);
+        }
+        self.crop = Some(CropSt { r: orig, drag: Some((handle, self.cursor, orig)) });
+        true
+    }
+
+    fn slide_crop(&mut self) {
+        let Some(c) = self.crop else { return };
+        let Some((h, start, orig)) = c.drag else { return };
+        let Some(doc) = &self.doc else { return };
+        let k = self.doc_scale.max(0.01);
+        let dx = (self.cursor.0 - start.0) as f32 / k;
+        let dy = (self.cursor.1 - start.1) as f32 / k;
+        let r = adjust_crop(orig, h, dx, dy, doc.w as f32, doc.h as f32);
+        self.crop = Some(CropSt { r, drag: Some((h, start, orig)) });
+    }
+
+    /// 应用裁剪：从**基础图**裁（不含标注），标注坐标跟着新原点平移。
+    fn apply_crop(&mut self) {
+        let Some(c) = self.crop.take() else { return };
+        let Some(doc) = self.doc.take() else { return };
+        let Some((x, y, w, h)) = clamp_crop_rect(c.r, doc.w, doc.h) else {
+            zx_core::log::warn("裁剪跳过：框太小或越界");
+            self.doc = Some(doc);
+            return;
+        };
+        let Some(newdoc) = output::crop_canvas(&doc, (x, y, w, h)) else {
+            self.doc = Some(doc);
+            return;
+        };
+        // 标注在图坐标里，原点挪了多少就反向平移多少；框外的部分导出时被画布边界裁掉。
+        // 撤销栈里的快照也要一起挪，否则裁完再撤销，标注会整体错位。
+        self.shift_annos(-x, -y);
+        self.selected = None;
+        // 屏幕选区跟着裁：Esc 退回选区时不会跳回裁剪前的位置
+        let k = self.doc_scale.max(0.01);
+        let r0 = self.doc_rect;
+        self.sel = RECT {
+            left: r0.left + (x as f32 * k).round() as i32,
+            top: r0.top + (y as f32 * k).round() as i32,
+            right: r0.left + ((x + w) as f32 * k).round() as i32,
+            bottom: r0.top + ((y + h) as f32 * k).round() as i32,
+        };
+        self.doc_sel = self.sel;
+        let (ow, oh) = (doc.w, doc.h);
+        self.doc = Some(newdoc);
+        self.invalidate_qr();
+        self.layout_doc(false);
+        zx_core::log::info(format!("裁剪完成：{w}×{h}（原 {ow}×{oh}）"));
     }
 
     fn open_style(&mut self) {
@@ -1963,6 +2669,7 @@ impl Ov {
         stitch::cancel();
         self.mode = Mode::Select;
         self.doc = Some(doc);
+        self.invalidate_qr();
         self.stage = Stage::Editing;
         self.selected = None;
         self.layout_doc(true);
@@ -2054,6 +2761,27 @@ impl Ov {
     }
 
     fn run(&mut self, act: Act) {
+        // 在裁剪模式里点复制/保存：先把裁剪应用掉，用户要的是"裁完这张"
+        if matches!(act, Act::Copy | Act::Save | Act::Upload | Act::Pin) && self.crop.is_some() {
+            self.apply_crop();
+        }
+        // 点了别的工具/动作就等于放弃裁剪框（避免带着一个看不见的框继续操作）
+        if !matches!(act, Act::Crop | Act::CropApply | Act::CropCancel) {
+            self.crop = None;
+        }
+        // 输出类动作在"可调整选区"阶段也要能用：先把当前选区切成图（标注会按原点对齐），
+        // 再走同一条合成路径——否则从这里复制出来的东西会绕过美化和样式。
+        if matches!(act, Act::Copy | Act::Save | Act::Upload | Act::Pin | Act::Qr)
+            && self.stage != Stage::Editing
+        {
+            if !self.sel_ok() {
+                return;
+            }
+            self.enter_editing(self.sel);
+            if self.doc.is_none() {
+                return;
+            }
+        }
         match act {
             Act::Tool(t) => {
                 self.tool = t;
@@ -2063,6 +2791,15 @@ impl Ov {
             }
             // 展开状态在点击处已经算好（见 WM_LBUTTONDOWN），这里不用再翻一次
             Act::ColorPick => {}
+            Act::Annotate => {
+                if self.sel_ok() {
+                    self.enter_editing(self.sel);
+                }
+            }
+            Act::Crop => self.enter_crop(),
+            Act::CropApply => self.apply_crop(),
+            Act::CropCancel => self.crop = None,
+            Act::Qr => self.do_qr(),
             Act::Undo => self.undo(),
             Act::Redo => self.redo(),
             Act::Beautify => self.open_style(),
@@ -2271,8 +3008,12 @@ impl Ov {
         }
     }
 
-    /// 编辑态：正在画 > 拖控制点 > 平移整条标注，优先级不能换。
+    /// 编辑态：裁剪框 > 正在画 > 拖控制点 > 平移整条标注，优先级不能换。
     fn slide_annotation(&mut self) {
+        if self.crop.as_ref().map(|c| c.drag.is_some()).unwrap_or(false) {
+            self.slide_crop();
+            return;
+        }
         if self.drawing.is_some() {
             let (lx, ly) = self.to_doc_clamped(self.cursor.0, self.cursor.1);
             if let Some(a) = &mut self.drawing {
@@ -2316,6 +3057,20 @@ impl Ov {
             self.refresh_cursor();
             return None;
         }
+        // 选区阶段的操作条：点在「复制」上不能顺手拉出一个新框。
+        if self.stage == Stage::Selected {
+            if let Some(act) = self
+                .toolbar
+                .iter()
+                .find(|(r, _)| target::hit(r, self.cursor.0, self.cursor.1))
+                .map(|(_, a)| *a)
+            {
+                self.run(act);
+                self.paint();
+                self.refresh_cursor();
+                return None;
+            }
+        }
         let req = match self.stage {
             Stage::Choosing | Stage::Dragging | Stage::Selected => {
                 self.begin_selection(hwnd);
@@ -2340,6 +3095,8 @@ impl Ov {
                 return;
             }
         }
+        // 重新拉框 = 换一张图：旧的标注和撤销栈都作废，否则标注会跟着新原点平移过去
+        self.drop_image();
         self.anchor = self.cursor;
         self.sel = RECT {
             left: self.cursor.0,
@@ -2355,6 +3112,20 @@ impl Ov {
     }
 
     fn press_editing(&mut self, hwnd: HWND) -> Option<(u32, POINT)> {
+        // 二维码面板压在最上层：点面板按钮就执行，点面板外就收起。
+        // 收起这一次点击不穿透（否则用户想"关面板"会顺手在图上画一笔）。
+        if self.qr.is_some() {
+            let hit = self
+                .qr_hits
+                .iter()
+                .find(|(r, _)| target::hit(r, self.cursor.0, self.cursor.1))
+                .map(|(_, b)| *b);
+            match hit {
+                Some(btn) => self.press_qr(btn),
+                None => self.qr = None,
+            }
+            return None;
+        }
         let palette_open = self.color_open;
         if palette_open {
             if let Some(pick) = self
@@ -2389,8 +3160,40 @@ impl Ov {
             return None;
         }
         self.color_open = false;
+        // 裁剪模式只认裁剪框：落在图里的点击不能再画标注
+        if self.crop.is_some() {
+            self.press_crop(hwnd);
+            return None;
+        }
         self.press_canvas(hwnd);
         None
+    }
+
+    /// 二维码面板上的动作。
+    fn press_qr(&mut self, btn: QrBtn) {
+        match btn {
+            QrBtn::Close => self.qr = None,
+            QrBtn::Copy => {
+                let Some(p) = &self.qr else { return };
+                let text = p.texts.join("
+");
+                if crate::copy_text(&text) {
+                    if let Some(p) = &mut self.qr {
+                        p.copied = Some(Instant::now());
+                    }
+                    unsafe {
+                        // 1.2 秒后把「已复制」换回「复制」（WM_TIMER 6）
+                        let _ = KillTimer(self.hwnd, 6);
+                        SetTimer(self.hwnd, 6, 1200, None);
+                    }
+                }
+            }
+            QrBtn::Open => {
+                if let Some(url) = self.qr.as_ref().and_then(|p| p.texts.first()) {
+                    open_url(url);
+                }
+            }
+        }
     }
 
     fn press_canvas(&mut self, hwnd: HWND) {
@@ -2484,6 +3287,20 @@ impl Ov {
                 }
                 self.dragging_anno = None;
                 self.anno_resize = None;
+                if let Some(c) = self.crop {
+                    // 只是点了一下（没拖动）：不能留下一个 0 尺寸的框，
+                    // 否则"进裁剪→顺手点一下→Enter"会提示裁剪失败，框也没了
+                    let tiny = c.r.2 < 2.0 || c.r.3 < 2.0;
+                    let r = if tiny {
+                        match &self.doc {
+                            Some(d) => (0.0, 0.0, d.w as f32, d.h as f32),
+                            None => c.r,
+                        }
+                    } else {
+                        c.r
+                    };
+                    self.crop = Some(CropSt { r, drag: None });
+                }
             }
             Stage::Choosing => {}
         }
@@ -2521,8 +3338,15 @@ impl Ov {
             self.start_record(forced);
             return false;
         }
-        self.trace_stage("松手进入编辑");
-        self.enter_editing(self.sel);
+        // 长截图是"框完立刻要按控制条"的流程，别让它多一步；
+        // 其余情况停在可调整选区——松手是唯一能改错框的时机，改完再进标注。
+        if self.mode == Mode::Long {
+            self.trace_stage("松手进入编辑（长截图）");
+            self.enter_editing(self.sel);
+            return true;
+        }
+        self.stage = Stage::Selected;
+        self.trace_stage("松手停在选区");
         true
     }
 
@@ -2576,6 +3400,11 @@ impl Ov {
         if pt.x >= self.vx && pt.y >= self.vy && pt.x < self.vx + self.vw && pt.y < self.vy + self.vh {
             self.cursor = (pt.x, pt.y);
         }
+        // 裁剪框、二维码面板开着时滚轮没有意义（改线宽只会让人莫名其妙）
+        if self.crop.is_some() || self.qr.is_some() {
+            self.paint();
+            return;
+        }
         match self.stage {
             Stage::Choosing => {
                 if self.mode == Mode::Append {
@@ -2616,6 +3445,30 @@ impl Ov {
 
     /// 编辑态快捷键。返回 false 表示动作已经把窗口收掉了，不要再重绘。
     fn key_editing(&mut self, key: u16, ctrl: bool, shift_down: bool) -> bool {
+        // 裁剪模式只认三个键：应用 / 取消 / 微调方向（方向键）
+        if self.crop.is_some() {
+            if key == VK_RETURN.0 {
+                self.apply_crop();
+                return true;
+            }
+            if key == VK_ESCAPE.0 {
+                self.crop = None;
+                self.trace_stage("取消裁剪");
+                return true;
+            }
+            return true;
+        }
+        // 面板打开时它更像一个弹窗：Enter 复制二维码内容，Esc 关掉
+        if self.qr.is_some() {
+            if key == VK_RETURN.0 {
+                self.press_qr(QrBtn::Copy);
+                return true;
+            }
+            if key == VK_ESCAPE.0 {
+                self.qr = None;
+                return true;
+            }
+        }
         if ctrl {
             match key {
                 k if k == b'C' as u16 => {
@@ -2644,11 +3497,18 @@ impl Ov {
                     self.do_ocr();
                     return false;
                 }
+                k if k == b'Q' as u16 => {
+                    self.do_qr();
+                    return false;
+                }
                 _ => {}
             }
         }
         match key {
             k if k == VK_ESCAPE.0 => {
+                if self.qr.take().is_some() {
+                    return true;
+                }
                 self.back_out();
                 false
             }
@@ -2663,6 +3523,10 @@ impl Ov {
                         self.annos.remove(i);
                     }
                 }
+                true
+            }
+            k if k == b'X' as u16 => {
+                self.enter_crop();
                 true
             }
             k => {
@@ -2692,9 +3556,11 @@ impl Ov {
         }
         if key == VK_ESCAPE.0 {
             if self.stage == Stage::Selected {
-                // 先退回重新框选，再按一次才退出。
+                // 先退回重新框选，再按一次才退出。放弃这次框选 = 连同标注一起作废，
+                // 否则下一次框出来的图会顶着上一次的标注（原点已经对不上）。
                 self.stage = Stage::Choosing;
                 self.sel = RECT::default();
+                self.drop_image();
                 return true;
             }
             self.close_soon();
@@ -2729,6 +3595,26 @@ impl Ov {
         }
         if ctrl {
             match key {
+                // 必须走 `run`：它会先把选区切成图（`do_copy` 自己拿不到 doc，
+                // 直接调等于什么都没发生——这是 19:xx 审计抓到的真 bug）。
+                k if k == b'C' as u16 => {
+                    if self.stage == Stage::Selected && self.sel_ok() {
+                        self.run(Act::Copy);
+                        return true;
+                    }
+                }
+                k if k == b'S' as u16 => {
+                    if self.stage == Stage::Selected && self.sel_ok() {
+                        self.run(Act::Save);
+                        return true;
+                    }
+                }
+                k if k == b'Q' as u16 => {
+                    if self.stage == Stage::Selected && self.sel_ok() {
+                        self.run(Act::Qr);
+                        return true;
+                    }
+                }
                 k if k == b'L' as u16 => {
                     if self.stage == Stage::Selected && self.sel_ok() {
                         self.start_long();
@@ -2775,14 +3661,7 @@ impl Ov {
             Stage::Choosing | Stage::Dragging => IDC_CROSS,
             Stage::Selected => {
                 let (x, y) = self.cursor;
-                match handle_at(self.sel, (x, y), (8.0 * self.scale()) as i32) {
-                    Some(Handle::N) | Some(Handle::S) => IDC_SIZENS,
-                    Some(Handle::E) | Some(Handle::W) => IDC_SIZEWE,
-                    Some(Handle::NW) | Some(Handle::SE) => IDC_SIZENWSE,
-                    Some(Handle::NE) | Some(Handle::SW) => IDC_SIZENESW,
-                    Some(Handle::Move) => IDC_SIZEALL,
-                    None => IDC_CROSS,
-                }
+                handle_cursor(handle_at(self.sel, (x, y), (8.0 * self.scale()) as i32))
             }
             Stage::Editing => self.cursor_editing(),
         }
@@ -2793,11 +3672,28 @@ impl Ov {
         let (x, y) = self.cursor;
         self.toolbar.iter().any(|(r, _)| target::hit(r, x, y))
             || self.palette.iter().any(|(r, _)| target::hit(r, x, y))
+            || self.qr_hits.iter().any(|(r, _)| target::hit(r, x, y))
     }
 
     /// 编辑态光标：画图工具十字、文字工字、选择工具箭头，
     /// 压在选中图形（或框线）上则是缩放/移动——这才是"点下去会发生什么"的预告。
     fn cursor_editing(&self) -> PCWSTR {
+        if self.qr.is_some() {
+            let over = self
+                .qr_hits
+                .iter()
+                .any(|(r, _)| target::hit(r, self.cursor.0, self.cursor.1));
+            return if over { IDC_HAND } else { IDC_ARROW };
+        }
+        if let Some(c) = self.crop {
+            if let Some((h, _, _)) = c.drag {
+                return handle_cursor(Some(h));
+            }
+            if let Some(scr) = self.crop_screen() {
+                let tol = (8.0 * self.scale()) as i32;
+                return handle_cursor(handle_at(scr, self.cursor, tol));
+            }
+        }
         if self.drawing.is_some() {
             return IDC_CROSS;
         }
@@ -2833,6 +3729,18 @@ impl Ov {
     }
 }
 
+/// 选区/裁剪框控制点 → 系统光标（没有命中就十字）。
+fn handle_cursor(h: Option<Handle>) -> PCWSTR {
+    match h {
+        Some(Handle::N) | Some(Handle::S) => IDC_SIZENS,
+        Some(Handle::E) | Some(Handle::W) => IDC_SIZEWE,
+        Some(Handle::NW) | Some(Handle::SE) => IDC_SIZENWSE,
+        Some(Handle::NE) | Some(Handle::SW) => IDC_SIZENESW,
+        Some(Handle::Move) => IDC_SIZEALL,
+        None => IDC_CROSS,
+    }
+}
+
 /// 标注控制点 → 系统光标。
 fn anno_cursor(h: AHdl) -> PCWSTR {
     match h {
@@ -2864,6 +3772,10 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                 o.detect(true);
                 o.paint();
             });
+            LRESULT(0)
+        }
+        WM_QR_READY => {
+            with_ov(|o| o.on_qr_ready());
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
@@ -2944,6 +3856,45 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                 }
                 with_ov(|o| {
                     o.color_flash = None;
+                    o.paint();
+                });
+                return LRESULT(0);
+            }
+            // 5 = 一次性提示到点
+            if w.0 == 5 {
+                unsafe {
+                    let _ = KillTimer(hwnd, 5);
+                }
+                with_ov(|o| {
+                    o.toast = None;
+                    o.paint();
+                });
+                return LRESULT(0);
+            }
+            // 7 = 二维码解析看门狗（后台线程没回来就别一直显示"解析中"）
+            if w.0 == 7 {
+                unsafe {
+                    let _ = KillTimer(hwnd, 7);
+                }
+                with_ov(|o| {
+                    if o.qr_busy {
+                        o.qr_busy = false;
+                        zx_core::log::warn("二维码解析超时（20s），已放开重试");
+                        o.toast = None;
+                    }
+                    o.paint();
+                });
+                return LRESULT(0);
+            }
+            // 6 = 二维码「已复制」回到「复制」
+            if w.0 == 6 {
+                unsafe {
+                    let _ = KillTimer(hwnd, 6);
+                }
+                with_ov(|o| {
+                    if let Some(p) = &mut o.qr {
+                        p.copied = None;
+                    }
                     o.paint();
                 });
                 return LRESULT(0);
@@ -3055,6 +4006,134 @@ fn handle_at(r: RECT, p: (i32, i32), tol: i32) -> Option<Handle> {
     }
 }
 
+/// 原点平移：当前标注 + 撤销/重做栈里的每一份快照一起挪。
+fn shift_snaps(
+    annos: &mut [Anno],
+    hist: &mut [Vec<Anno>],
+    redo: &mut [Vec<Anno>],
+    dx: i32,
+    dy: i32,
+) {
+    if dx == 0 && dy == 0 {
+        return;
+    }
+    for a in annos {
+        a.translate(dx, dy);
+    }
+    for snap in hist.iter_mut().chain(redo.iter_mut()) {
+        for a in snap {
+            a.translate(dx, dy);
+        }
+    }
+}
+
+/// 裁剪框取整并夹进图内；小于 2px 就返回 None（裁出来是一张空图，没有意义）。
+///
+/// 框本身是浮点的，取整可能比图多出 1px——不在这里收一次，合法裁剪会被
+/// `crop_canvas` 当成越界直接拒绝。
+fn clamp_crop_rect(r: CropRect, dw: i32, dh: i32) -> Option<(i32, i32, i32, i32)> {
+    let x = (r.0.round() as i32).clamp(0, (dw - 2).max(0));
+    let y = (r.1.round() as i32).clamp(0, (dh - 2).max(0));
+    let w = (r.2.round() as i32).min(dw - x);
+    let h = (r.3.round() as i32).min(dh - y);
+    if w < 2 || h < 2 {
+        return None;
+    }
+    Some((x, y, w, h))
+}
+
+/// 裁剪框调整：按手柄改边、内部平移；结果始终夹在图内并保证最小边长。
+///
+/// 拖过对边时翻转（和选区手柄同一个手感），所以返回值永远是正的宽高。
+fn adjust_crop(r: CropRect, h: Handle, dx: f32, dy: f32, cw: f32, ch: f32) -> CropRect {
+    let (x, y, w, hh) = r;
+    let (mut l, mut t) = (x, y);
+    let (mut rr, mut b) = (x + w, y + hh);
+    if h == Handle::Move {
+        let (w0, h0) = ((rr - l).max(1.0), (b - t).max(1.0));
+        let l = (l + dx).clamp(0.0, (cw - w0).max(0.0));
+        let t = (t + dy).clamp(0.0, (ch - h0).max(0.0));
+        return (l, t, w0, h0);
+    }
+    if matches!(h, Handle::W | Handle::NW | Handle::SW) {
+        l += dx;
+    }
+    if matches!(h, Handle::E | Handle::NE | Handle::SE) {
+        rr += dx;
+    }
+    if matches!(h, Handle::N | Handle::NW | Handle::NE) {
+        t += dy;
+    }
+    if matches!(h, Handle::S | Handle::SW | Handle::SE) {
+        b += dy;
+    }
+    if l > rr {
+        std::mem::swap(&mut l, &mut rr);
+    }
+    if t > b {
+        std::mem::swap(&mut t, &mut b);
+    }
+    let min = 4.0_f32.min(cw).min(ch).max(1.0);
+    l = l.clamp(0.0, (cw - min).max(0.0));
+    rr = rr.clamp(l + min, cw);
+    t = t.clamp(0.0, (ch - min).max(0.0));
+    b = b.clamp(t + min, ch);
+    (l, t, rr - l, b - t)
+}
+
+/// 按像素宽度折行（逐字符，中文也能断），最多 `max_lines` 行，超出补省略号。
+fn wrap_text(cv: &mut Canvas, text: &str, fs: f32, maxw: f32, max_lines: usize) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for ch in text.chars() {
+        if ch == '\n' {
+            lines.push(std::mem::take(&mut cur));
+            continue;
+        }
+        let mut probe = cur.clone();
+        probe.push(ch);
+        if !cur.is_empty() && cv.measure(&probe, fs, false) > maxw {
+            lines.push(std::mem::take(&mut cur));
+            cur.push(ch);
+        } else {
+            cur = probe;
+        }
+    }
+    if !cur.is_empty() {
+        lines.push(cur);
+    }
+    if lines.len() > max_lines {
+        lines.truncate(max_lines);
+        if let Some(last) = lines.last_mut() {
+            last.push('…');
+        }
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
+}
+
+fn looks_url(s: &str) -> bool {
+    let s = s.trim_start();
+    s.starts_with("http://") || s.starts_with("https://")
+}
+
+/// 用系统默认浏览器打开链接。
+fn open_url(url: &str) {
+    let w: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        ShellExecuteW(
+            None,
+            windows::core::w!("open"),
+            PCWSTR(w.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
 /// 滚轮调线宽：0.5 一档，范围 1–32。
 fn clamp_width(w: f32, up: bool) -> f32 {
     (if up { w + 0.5 } else { w - 0.5 }).clamp(1.0, 32.0)
@@ -3075,6 +4154,11 @@ fn tip_of(act: Act) -> (&'static str, &'static str) {
             Tool::Counter => ("序号工具：在图上点一下放一个号", "N"),
         },
         Act::ColorPick => ("颜色", ""),
+        Act::Annotate => ("标注：进入标注编辑", "Enter"),
+        Act::Crop => ("裁剪：框出要保留的画面，Enter 应用", "X"),
+        Act::CropApply => ("应用裁剪", "Enter"),
+        Act::CropCancel => ("取消裁剪", "Esc"),
+        Act::Qr => ("二维码：解析图里的码（本地解码，不联网）", "Ctrl+Q"),
         Act::Undo => ("撤销", "Ctrl+Z"),
         Act::Redo => ("重做", "Ctrl+Shift+Z"),
         Act::Beautify => ("美化：背景 / 边距 / 圆角 / 水印", ""),
@@ -3137,5 +4221,81 @@ mod tests {
         assert_eq!(handle_at(r, (200, 200), 8), Some(Handle::S));
         assert_eq!(handle_at(r, (200, 150), 8), Some(Handle::Move));
         assert_eq!(handle_at(r, (600, 600), 8), None);
+    }
+
+    #[test]
+    fn crop_move_keeps_size_and_clamps_position() {
+        let r = (10.0, 20.0, 100.0, 50.0);
+        let out = adjust_crop(r, Handle::Move, 5.0, -5.0, 200.0, 200.0);
+        assert_eq!(out, (15.0, 15.0, 100.0, 50.0));
+        // 拖出右下角：贴边，尺寸不变
+        let out = adjust_crop(r, Handle::Move, 500.0, 500.0, 200.0, 200.0);
+        assert_eq!(out, (100.0, 150.0, 100.0, 50.0));
+    }
+
+    #[test]
+    fn crop_resize_flips_when_crossing_the_opposite_edge() {
+        let r = (10.0, 20.0, 100.0, 50.0);
+        let out = adjust_crop(r, Handle::W, 200.0, 0.0, 300.0, 300.0);
+        assert!(out.2 > 0.0 && out.3 > 0.0);
+        assert!(out.0 >= 0.0 && out.0 + out.2 <= 300.001);
+        // 拖到图外：夹在图内
+        let out = adjust_crop(r, Handle::SE, 9000.0, 9000.0, 300.0, 300.0);
+        assert!(out.0 + out.2 <= 300.001 && out.1 + out.3 <= 300.001);
+    }
+
+    #[test]
+    fn crop_never_shrinks_below_minimum() {
+        let out = adjust_crop((0.0, 0.0, 300.0, 300.0), Handle::E, -299.0, 0.0, 300.0, 300.0);
+        assert!(out.2 >= 3.9, "宽度被压到 {} 了", out.2);
+        let out = adjust_crop((0.0, 0.0, 300.0, 300.0), Handle::N, 0.0, 500.0, 300.0, 300.0);
+        assert!(out.3 >= 3.9, "高度被压到 {} 了", out.3);
+    }
+
+    #[test]
+    fn wrap_text_keeps_breaks_and_caps_lines() {
+        let mut cv = Canvas::new(8, 8, 96);
+        let lines = wrap_text(&mut cv, "a\nb\nc\nd", 12.0, 10_000.0, 3);
+        assert_eq!(lines.len(), 3);
+        assert!(lines[2].ends_with('…'));
+        // 空输入也得给一行，否则面板算高度会塌成 0
+        let lines = wrap_text(&mut cv, "", 12.0, 100.0, 3);
+        assert_eq!(lines.len(), 1);
+    }
+
+    #[test]
+    fn shift_moves_annotations_and_history_together() {
+        let mut a = Anno::new(Tool::Rect, (10, 20), PALETTE[0], 0);
+        a.set_end((30, 40));
+        let mut annos = vec![a.clone()];
+        let mut hist = vec![vec![a.clone()]];
+        let mut redo = vec![vec![a]];
+        shift_snaps(&mut annos, &mut hist, &mut redo, -5, -7);
+        assert_eq!(annos[0].a, (5, 13));
+        assert_eq!(hist[0][0].a, (5, 13));
+        assert_eq!(redo[0][0].b, (25, 33));
+        // 零位移不该改动任何东西（也避免无谓的重算）
+        shift_snaps(&mut annos, &mut hist, &mut redo, 0, 0);
+        assert_eq!(annos[0].a, (5, 13));
+    }
+
+    #[test]
+    fn crop_rect_is_clamped_into_the_image() {
+        // 取整溢出 1px：夹回图内，而不是被拒
+        let r = clamp_crop_rect((0.4, 0.4, 100.6, 50.6), 100, 50).expect("不该被拒");
+        assert_eq!(r, (0, 0, 100, 50));
+        // 负数起点
+        let r = clamp_crop_rect((-3.0, -3.0, 20.0, 20.0), 100, 100).unwrap();
+        assert_eq!((r.0, r.1), (0, 0));
+        // 太小的框直接拒绝
+        assert!(clamp_crop_rect((10.0, 10.0, 1.0, 40.0), 100, 100).is_none());
+    }
+
+    #[test]
+    fn url_detection_is_strict() {
+        assert!(looks_url("https://lxzt.fun"));
+        assert!(looks_url("  http://a.b/c"));
+        assert!(!looks_url("lxzt.fun"));
+        assert!(!looks_url("WIFI:S:foo;"));
     }
 }
