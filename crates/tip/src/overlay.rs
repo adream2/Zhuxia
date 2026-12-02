@@ -770,7 +770,13 @@ fn caret_place_in(
 /// 这个位置在聊天输入框里通常是空白（文字从左边开始），既挨着输入区又不遮字；
 /// 之前贴在框的下方，用户觉得"右下角别扭"。
 fn field_place(w: i32, h: i32, s: f32, rc: RECT) -> (i32, i32) {
-    let work = work_area_at(rc.left, rc.top);
+    field_place_in(w, h, s, rc, work_area_at(rc.left, rc.top))
+}
+
+/// 真正的摆放逻辑：工作区从外面传。
+/// 不这么拆，测试就只能去读真实显示器——CI 的 1024×768 会把坐标夹到 958，
+/// 结果测试在本地过、在流水线上挂（`field_anchor_goes_to_the_box_top_right`）。
+fn field_place_in(w: i32, h: i32, s: f32, rc: RECT, work: RECT) -> (i32, i32) {
     let m = (6.0 * s) as i32;
     let inset = (10.0 * s) as i32;
     let top = (4.0 * s) as i32;
@@ -895,7 +901,9 @@ mod tests {
     #[test]
     fn field_anchor_goes_to_the_box_top_right() {
         let rc = RECT { left: 881, top: 1237, right: 2010, bottom: 1301 };
-        let (x, y) = field_place(60, 27, 1.0, rc);
+        // 显式给一块够大的工作区：位置逻辑不该依赖跑测试的那块屏
+        let work = RECT { left: 0, top: 0, right: 2560, bottom: 1440 };
+        let (x, y) = field_place_in(60, 27, 1.0, rc, work);
         assert_eq!(x, 2010 - 60 - 10, "贴在框内右侧，留 10px");
         assert_eq!(y, 1237 + 4, "贴在框内顶部，留 4px");
     }
