@@ -192,6 +192,45 @@ unsafe fn force_opaque(bits: *mut u8, len: usize) {
     }
 }
 
+/// 某个矩形所在显示器的**有效 DPI**（per-monitor aware 进程的窗口尺寸就是物理像素，
+/// 自绘 UI 必须按它放大）。拿不到返回 96。
+///
+/// 不要用 `GetDpiForWindow`：它要求窗口已经落在目标显示器上，而录制条/倒计时窗
+/// 都是"先算尺寸再建窗"，那时窗口还在默认位置，问出来是主屏的 DPI。
+pub fn dpi_for(r: RECT) -> u32 {
+    use windows::Win32::Graphics::Gdi::{MonitorFromRect, MONITOR_DEFAULTTONEAREST};
+    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+    unsafe {
+        let mon = MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST);
+        let (mut dx, mut dy) = (96u32, 96u32);
+        if GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy).is_ok() && dx >= 96 {
+            return dx.min(384);
+        }
+    }
+    96
+}
+
+/// 某个矩形所在显示器的**工作区**（已扣掉任务栏）。
+///
+/// "贴屏幕正下方"不能直接用虚拟桌面下沿：任务栏高度随 DPI 变、位置可能在上/左/右，
+/// 写死 48 或 64 都是猜。多屏时各屏工作区也各不相同。
+pub fn work_area(r: RECT) -> Option<RECT> {
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromRect, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
+    unsafe {
+        let mon = MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(mon, &mut info).as_bool() {
+            return Some(info.rcWork);
+        }
+    }
+    None
+}
+
 /// 把矩形裁到帧内。
 pub fn clamp_rect(r: RECT, bounds: RECT) -> RECT {
     RECT {

@@ -66,7 +66,9 @@ pub struct GifWriter {
     fps: i32,
     /// 延迟的厘秒余数（`ticks * 100 / fps` 的余数带进位，零漂移）。
     carry: u64,
-    /// 一共 push 了多少节拍（帧数统计）。
+    /// 上一次收到的时间轴节拍（`push_at` 用它算"这一帧要显示几个节拍"）
+    last_tick: u32,
+    /// 时间轴上一共走了多少节拍（累加的是每帧的节拍跨度，不是 push 次数）。
     pub ticks: u32,
     /// 真正写进 GIF 的帧数。
     pub frames: u32,
@@ -125,6 +127,7 @@ impl GifWriter {
             written: None,
             seen: None,
             fps: fps.clamp(5, 25),
+            last_tick: 0,
             carry: 0,
             ticks: 0,
             frames: 0,
@@ -133,19 +136,33 @@ impl GifWriter {
         })
     }
 
-    /// 推进一个节拍。内容没变就不写帧，只把时长累加到上一帧。
+    /// 固定一格写一帧：内容没变就不写帧，只把时长累加到上一帧。
+    /// （自检和"手上一帧就是一格"的老路径用；录制走 `push_at`。）
     pub fn push(&mut self, frame: &FrameBuf) -> std::io::Result<()> {
-        self.ticks = self.ticks.saturating_add(1);
+        self.push_span(frame, 1)
+    }
+
+    /// 按时间轴节拍写一帧。**GIF 没有时间戳，只有"帧延迟"**，所以必须知道这一帧
+    /// 在时间轴上占了几格：抓屏跟不上时 `tick` 会跳号，按"每次 push 算一格"记的话
+    /// 丢帧越多久 GIF 越快（实测 debug 版录 2.5 秒，出来只有 1.0 秒）。
+    pub fn push_at(&mut self, frame: &FrameBuf, tick: u32) -> std::io::Result<()> {
+        let span = tick.saturating_sub(self.last_tick).max(1);
+        self.last_tick = tick;
+        self.push_span(frame, span)
+    }
+
+    fn push_span(&mut self, frame: &FrameBuf, span: u32) -> std::io::Result<()> {
+        self.ticks = self.ticks.saturating_add(span);
         if let Some(seen) = self.seen.as_mut() {
             if same_frame(&seen.frame, frame) {
-                seen.ticks = seen.ticks.saturating_add(1);
+                seen.ticks = seen.ticks.saturating_add(span);
                 return Ok(());
             }
             // 内容变了：`seen` 的显示到此结束，把它写出去（带它实际保持的时长）
             let pending = self.seen.take().expect("seen");
             self.write_pending(pending)?;
         }
-        self.seen = Some(Pending { frame: frame.clone(), ticks: 1 });
+        self.seen = Some(Pending { frame: frame.clone(), ticks: span });
         Ok(())
     }
 
@@ -489,6 +506,34 @@ mod tests {
         let mut b = FrameBuf::new(w, h);
         b.clear(argb);
         b
+    }
+
+    #[test]
+    fn push_at_uses_tick_span_for_delay() {
+        // 抓屏跟不上时 tick 会跳号（丢帧）。延迟必须按**节拍差**算，不然丢帧越多久
+        // GIF 越快——这条回归是实机跑出来的（debug 版录 2.5s，出来只有 1.0s）。
+        let dir = std::env::temp_dir().join("zhuxia-gif-span");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("span.gif");
+        let _ = std::fs::remove_file(&path);
+        let mut w = GifWriter::create(&path, 8, 8, 10).expect("create");
+        let a = buf(8, 8, 0xFF102030);
+        let b = buf(8, 8, 0xFF405060);
+        // 节拍 0 → 3：第一帧占 1 格（最小值），第二帧占 3 格，共 4 格 = 40cs
+        w.push_at(&a, 0).expect("push a");
+        w.push_at(&b, 3).expect("push b");
+        w.finish().expect("finish");
+        let bytes = std::fs::read(&path).expect("read gif");
+        let mut opts = gif::DecodeOptions::new();
+        opts.set_color_output(gif::ColorOutput::RGBA);
+        let mut dec = opts.read_info(std::io::Cursor::new(bytes)).expect("gif header");
+        let (mut n, mut cs) = (0u32, 0u32);
+        while let Ok(Some(f)) = dec.read_next_frame() {
+            n += 1;
+            cs += f.delay as u32;
+        }
+        assert_eq!(n, 2, "两帧");
+        assert_eq!(cs, 40, "1 + 3 格 @10fps = 40 厘秒");
     }
 
     #[test]

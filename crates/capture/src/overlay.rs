@@ -277,6 +277,9 @@ struct Ov {
     toast: Option<(String, Instant)>,
     /// 本次会话的设计 token（读注册表取浅色/深色，每帧查太贵，开会话时定一次）
     tk: Tokens,
+    /// 上一帧操作条的矩形（画布坐标）。按键提示要绕开它——否则整屏选区时
+    /// 操作条会被夹到顶部，正好躲在提示气泡后面，看不见也点不到。
+    bar_rect: Option<(f32, f32, f32, f32)>,
 }
 
 thread_local! {
@@ -466,6 +469,7 @@ fn spawn_overlay(frame: Option<Frame>, doc: Option<Canvas>, hidden: Vec<HWND>,
         qr_hits: Vec::new(),
         toast: None,
         tk: design::tokens(),
+        bar_rect: None,
     });
     let mut pt = POINT::default();
     unsafe { let _ = GetCursorPos(&mut pt); }
@@ -550,6 +554,18 @@ fn spawn_overlay(frame: Option<Frame>, doc: Option<Canvas>, hidden: Vec<HWND>,
                 "selected" => {
                     o.sel = rect;
                     o.doc_sel = rect;
+                    o.stage = Stage::Selected;
+                }
+                // 整屏选区：操作条上下都没空间，用来核对它不会被按键提示压住
+                "selected-full" => {
+                    let full = RECT {
+                        left: o.vx,
+                        top: o.vy,
+                        right: o.vx + o.vw,
+                        bottom: o.vy + o.vh,
+                    };
+                    o.sel = full;
+                    o.doc_sel = full;
                     o.stage = Stage::Selected;
                 }
                 "crop" => {
@@ -920,6 +936,7 @@ impl Ov {
         self.chips.clear();
         self.palette.clear();
         self.qr_hits.clear();
+        self.bar_rect = None;
 
         match self.stage {
             Stage::Choosing | Stage::Dragging | Stage::Selected => self.paint_select(s),
@@ -1224,7 +1241,23 @@ impl Ov {
             .min(self.vw as f32 - 12.0 * s);
         let h = 28.0 * s;
         let x = ((self.vw as f32 - w) / 2.0).max(6.0 * s);
-        let y = if self.mode == Mode::Append { 52.0 * s } else { 16.0 * s };
+        // 提示默认贴顶；如果那一行被操作条占了就换到底部。
+        // 整屏选区时操作条只能落在顶部或底部，不避让就必然压住其中一个。
+        let top = if self.mode == Mode::Append { 52.0 * s } else { 16.0 * s };
+        let bottom = (self.vh as f32 - h - 16.0 * s).max(6.0 * s);
+        let y = match self.bar_rect {
+            Some((bx, by, bw, bh)) => {
+                let hit = |y: f32| bx < x + w && bx + bw > x && by < y + h && by + bh > y;
+                if !hit(top) {
+                    top
+                } else if !hit(bottom) {
+                    bottom
+                } else {
+                    top
+                }
+            }
+            None => top,
+        };
         design::bubble(&mut self.canvas, x, y, w, h, &tk, s);
         design::text(
             &mut self.canvas,
@@ -1526,10 +1559,22 @@ impl Ov {
         let sx = (((anchor.left + anchor.right) as f32 / 2.0 - total_w / 2.0) - self.vx as f32)
             .clamp(6.0 * s, max_x);
         let below = (anchor.bottom - self.vy) as f32 + 8.0 * s;
+        let above = (anchor.top - self.vy) as f32 - total_h - 8.0 * s;
         let sy = if below + total_h + 8.0 * s < self.vh as f32 {
             below
+        } else if above >= 6.0 * s {
+            above
         } else {
-            ((anchor.top - self.vy) as f32 - total_h - 8.0 * s).max(6.0 * s)
+            // 上下都没有空位（选区铺满屏幕）：落到底部中间。
+            // 老实现是夹到 y=6，正好压在上方的按键提示气泡底下——看不见也点不到。
+            // 底部要贴的是**工作区**下沿，不能写死"抬 64px 让任务栏"：任务栏高度随
+            // DPI/多屏/位置变化，猜一个数在 150% 缩放下就会压住任务栏图标。
+            let wa = screen::work_area(anchor);
+            let bottom = match wa {
+                Some(w) => (w.bottom - self.vy) as f32,
+                None => self.vh as f32,
+            };
+            (bottom - total_h - 8.0 * s).clamp(6.0 * s, (self.vh as f32 - total_h - 6.0 * s).max(6.0 * s))
         };
         design::floating_panel(
             &mut self.canvas,
@@ -1537,6 +1582,7 @@ impl Ov {
             &t,
             s,
         );
+        self.bar_rect = Some((sx, sy, total_w, total_h));
         let hovered = self.paint_row(slots, sx, sy, total_h, BAR_PAD * s, GAP * s, s);
         if let Some((rc, act)) = hovered {
             self.paint_tip(rc, act, sy, sy + total_h, s);

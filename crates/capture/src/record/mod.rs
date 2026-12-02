@@ -23,6 +23,7 @@ pub mod audio;
 pub mod bar;
 pub mod camera;
 pub mod compose;
+pub mod countdown;
 pub mod gifenc;
 pub mod grab;
 pub mod mp4;
@@ -60,10 +61,10 @@ enum Sink {
 }
 
 impl Sink {
-    /// 按节拍序号写（GIF 没有时间戳，忽略序号）。
+    /// 按节拍序号写。GIF 没有时间戳，但**要用序号算帧延迟**（丢帧时序号会跳）。
     fn push_at(&mut self, frame: &FrameBuf, tick: u32) -> std::io::Result<()> {
         match self {
-            Sink::Gif(w) => w.push(frame),
+            Sink::Gif(w) => w.push_at(frame, tick),
             Sink::Mp4(w) => w.push_at(frame, tick),
         }
     }
@@ -127,22 +128,23 @@ pub struct UiState {
     pub discard: AtomicBool,
     /// 倒计时剩余秒数（0 = 已开始）
     pub countdown: AtomicU32,
+    /// 倒计时窗**已经从屏幕上消失**。
+    ///
+    /// 倒计时窗是 UI 线程上的另一层窗口，销毁时机由那条 120ms 的定时器决定；
+    /// 录制线程一看到 `countdown == 0` 就开始抓帧，不握手的话前几帧会把
+    /// "大字数字 + 压暗"录进画面（音频关闭、启动快的机器上尤其明显）。
+    pub countdown_done: AtomicBool,
     pub frames: AtomicU32,
     pub elapsed_ms: AtomicU64,
     pub bytes: AtomicU64,
     /// 控制栏显示用（录制期间不变）
     pub fps: AtomicU32,
-    pub cam_label: Mutex<String>,
     /// 音频状态文案（"系统声音 + 麦克风" / "无声音"）
     pub audio_label: Mutex<String>,
     /// 控制条上的麦克风静音开关（音频线程每轮读取）
     pub mic_muted: Arc<AtomicBool>,
     /// 磁盘快满了（控制条把计时变成橙色，提醒用户准备停）
     pub disk_low: AtomicBool,
-    /// 最近一帧缩略图（BGRA）
-    pub thumb: Mutex<Option<(i32, i32, Vec<u8>)>>,
-    /// GIF 先写这里，成功后 rename 到 `dst`。
-    pub dst: PathBuf,
 }
 
 static STATE: OnceLock<Mutex<Option<Arc<UiState>>>> = OnceLock::new();
@@ -208,6 +210,17 @@ const DISK_STOP: u64 = 512 * 1024 * 1024;
 /// 到这以下开始提示（计时变橙）
 const DISK_WARN: u64 = 2 * 1024 * 1024 * 1024;
 
+/// 日志里用的体积（1 位小数够看）
+fn fmt_bytes_short(b: u64) -> String {
+    if b >= 1024 * 1024 * 1024 {
+        format!("{:.1} GB", b as f64 / 1073741824.0)
+    } else if b >= 1024 * 1024 {
+        format!("{:.1} MB", b as f64 / 1048576.0)
+    } else {
+        format!("{} KB", b / 1024)
+    }
+}
+
 /// 唯一的重名处理：`name.gif` / `name-2.gif` / …
 fn unique_path(dir: &std::path::Path, base: &str, ext: &str) -> PathBuf {
     let mut p = dir.join(format!("{base}.{ext}"));
@@ -249,8 +262,13 @@ pub fn run_with(sel: Rect, forced: Option<RecordFormat>) -> bool {
         cfg.format = fmt;
         // GIF 直接按原尺寸录会大到没法贴；用户没显式设长边时按 960 收一档
         // （与 ZHUXIA_RECORD_FORMAT=gif 的旧行为一致）。
-        if fmt == RecordFormat::Gif && cfg.max_width == 0 {
-            cfg.max_width = 960;
+        if fmt == RecordFormat::Gif {
+            if cfg.max_width == 0 {
+                cfg.max_width = 960;
+            }
+            // 帧率也要按 GIF 的上限收：cfg 里"格式=视频"时是 30fps，强制录 GIF 却只在
+            // 写盘那侧偷偷夹到 25 → 时间轴按 30 排、延迟按 25 算，整段时间偏 20%。
+            cfg.fps = cfg.fps.clamp(5, 25);
         }
     }
     // 自检/脚本用：临时覆盖帧率
@@ -339,22 +357,28 @@ pub fn run_with(sel: Rect, forced: Option<RecordFormat>) -> bool {
 
     // 自检模式：`ZHUXIA_RECORD_AUTO=<毫秒>` 跳过倒计时、到点自动完成。
     let auto_ms: Option<u64> = std::env::var("ZHUXIA_RECORD_AUTO").ok().and_then(|v| v.parse().ok());
-    let countdown = if auto_ms.is_some() { 0 } else { cfg.countdown };
+    // 自检/脚本用：强制指定倒计时秒数（`ZHUXIA_RECORD_AUTO` 会把它按 0 处理，
+    // 想同时验倒计时和自动收尾就得有这一条）
+    let countdown = match std::env::var("ZHUXIA_RECORD_COUNTDOWN")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+    {
+        Some(v) => v,
+        None if auto_ms.is_some() => 0,
+        None => cfg.countdown.max(0) as u64,
+    };
 
     let st = Arc::new(UiState {
         paused: AtomicBool::new(false),
         stop: AtomicBool::new(false),
         discard: AtomicBool::new(false),
         countdown: AtomicU32::new(if countdown > 0 { countdown as u32 } else { 0 }),
+        // 没有倒计时就等于"已经消失"，录制线程不必等
+        countdown_done: AtomicBool::new(countdown == 0),
         frames: AtomicU32::new(0),
         elapsed_ms: AtomicU64::new(0),
         bytes: AtomicU64::new(0),
         fps: AtomicU32::new(cfg.fps.max(1) as u32),
-        cam_label: Mutex::new(match cam_size {
-            Some((w, h)) => format!("摄像头 {w}×{h}"),
-            None if cfg.camera.enabled => "摄像头不可用".to_string(),
-            None => "只录屏幕".to_string(),
-        }),
         audio_label: Mutex::new(if want_audio {
             match (cfg.audio.system, cfg.audio.mic) {
                 (true, true) => "系统声音 + 麦克风".to_string(),
@@ -367,8 +391,6 @@ pub fn run_with(sel: Rect, forced: Option<RecordFormat>) -> bool {
         }),
         mic_muted: Arc::new(AtomicBool::new(false)),
         disk_low: AtomicBool::new(false),
-        thumb: Mutex::new(None),
-        dst: dst.clone(),
     });
     *slot().lock().unwrap_or_else(|p| p.into_inner()) = Some(st.clone());
 
@@ -392,7 +414,7 @@ pub fn run_with(sel: Rect, forced: Option<RecordFormat>) -> bool {
     let worker = std::thread::Builder::new()
         .name("zx-record".into())
         .spawn(move || {
-            let r = record_loop(sel, &cfg, &spec, &plan, feed, sink, &st2, auto_ms);
+            let r = record_loop(sel, &cfg, &spec, &plan, feed, sink, &st2, auto_ms, countdown, &dst);
             let _ = tx.send(r);
         })
         .ok();
@@ -418,7 +440,15 @@ pub fn run_with(sel: Rect, forced: Option<RecordFormat>) -> bool {
             false
         }
         (_, Ok(path)) => {
-            zx_core::log::info(format!("录屏完成：{}", path.display()));
+            // 别只写"帧数"：编码器会按时间轴补重复帧，文件里的帧数和"写入帧数"不一致，
+            // 日志写时长更好对账（视频长度 = 时长）。
+            zx_core::log::info(format!(
+                "录屏完成：{}（{:.1}s · 实拍 {} 帧 · {}）",
+                path.display(),
+                st.elapsed_ms.load(Ordering::Relaxed) as f64 / 1000.0,
+                st.frames.load(Ordering::Relaxed),
+                fmt_bytes_short(st.bytes.load(Ordering::Relaxed))
+            ));
             // 响一声？保持和截图一致：不弹窗、不打断，日志 + 目录里能看到文件即可。
             true
         }
@@ -440,9 +470,11 @@ fn record_loop(
     mut sink: Sink,
     st: &Arc<UiState>,
     auto_ms: Option<u64>,
+    countdown: u64,
+    dst: &std::path::Path,
 ) -> Result<PathBuf, String> {
     // 倒计时（期间完全不抓帧，用户有时间把窗口摆好）
-    let mut left = if auto_ms.is_some() { 0 } else { cfg.countdown };
+    let mut left = countdown;
     while left > 0 && !st.stop.load(Ordering::SeqCst) {
         st.countdown.store(left as u32, Ordering::SeqCst);
         let tick = Instant::now();
@@ -458,6 +490,17 @@ fn record_loop(
     if st.stop.load(Ordering::SeqCst) {
         sink.abort();
         return Err("倒计时被取消".into());
+    }
+    // 等倒计时窗真的消失再抓帧（见 `UiState::countdown_done` 的注释）。
+    // 兜底 500ms：万一 UI 线程那边没回音，宁可少等也不能把倒计时录进去。
+    if countdown > 0 {
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while !st.countdown_done.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if Instant::now() >= deadline {
+            zx_core::log::warn("倒计时窗 500ms 内没消失，照常开录（前几帧可能带倒计时）");
+        }
     }
 
     // 把系统时钟粒度压到 1ms（默认 15.6ms，10fps 会漂 ±10%）。退出时自动还原。
@@ -483,6 +526,7 @@ fn record_loop(
     let mut plan = plan0.clone();
     let mut out = FrameBuf::new(plan.w, plan.h);
     let mut last_cam: Option<(i32, i32)> = plan.camera.as_ref().map(|_| (cam.w, cam.h));
+    let mut last_cam_state = CamState::Starting;
 
     // 音频先起、并等设备真正打开，**再**开始给画面计时。
     // 否则打开 WASAPI 的 50~100ms 会让音轨比画面短一截（录得越久越明显）。
@@ -518,17 +562,16 @@ fn record_loop(
     let mut tick: u32 = 0;
     // 之前各段累计的节拍数：暂停把时间轴接上，而不是重置
     let mut tick_base: u32 = 0;
-    // 实际写出的帧数（丢帧时小于时间轴节拍数）
+    // 真正合成并推给编码器的帧数（丢帧时小于时间轴节拍数）。
+    // 注意：这**不是**文件里的帧数——编码器会按时间轴补重复帧，文件帧数通常更多。
     let mut written: u32 = 0;
     // 0 = 不限制（默认）。只有用户明确填了正数才到点自动完成。
     let max_ticks = (cfg.max_seconds.max(0) as u32).saturating_mul(fps);
     let mut last_disk_check = Instant::now() - Duration::from_secs(60);
-    let disk_dir = st
-        .dst
+    let disk_dir = dst
         .parent()
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| PathBuf::from("."));
-    let mut last_thumb_tick = 0u32;
     let mut grab_fail = 0u32;
     // 因为"音频超前画面太多"被丢掉的块数
     let mut audio_trimmed = 0u64;
@@ -594,6 +637,11 @@ fn record_loop(
             let (seq, s) = f.poll(&mut cam);
             cam_state = s;
             cam_ok = seq > 0 && cam.w > 1 && cam.h > 1;
+        }
+        // 状态翻转只打一行：画中画黑了/没出来时，日志里至少查得到原因
+        if cam_state != last_cam_state {
+            zx_core::log::info(format!("摄像头状态：{cam_state:?}"));
+            last_cam_state = cam_state;
         }
         let cam_size = if cam_ok { Some((cam.w, cam.h)) } else { None };
         let cam_changed = cam_size != last_cam;
@@ -665,29 +713,6 @@ fn record_loop(
         st.frames.store(written, Ordering::Relaxed);
         st.bytes.store(sink.bytes(), Ordering::Relaxed);
         st.elapsed_ms.store((g_tick as u64 + 1) * 1000 / fps as u64, Ordering::Relaxed);
-        if let Ok(mut g) = st.cam_label.lock() {
-            let want = match (cam_ok, cam_state) {
-                (true, _) => format!("摄像头 {}×{}", cam.w, cam.h),
-                (false, CamState::Lost) => "摄像头已断开".to_string(),
-                (false, CamState::Failed) => "摄像头不可用".to_string(),
-                (false, CamState::Starting) => "摄像头启动中…".to_string(),
-                (false, CamState::Running) => "摄像头无帧".to_string(),
-            };
-            if *g != want {
-                *g = want;
-            }
-        }
-
-        // 缩略图每 5 个节拍更新一次（预览不需要跟满帧）
-        if g_tick.saturating_sub(last_thumb_tick) >= 5 || last_thumb_tick == 0 {
-            last_thumb_tick = g_tick;
-            let (tw, th) = (168, 50);
-            let t = out.thumbnail(tw, th);
-            if let Ok(mut g) = st.thumb.lock() {
-                *g = Some((t.w, t.h, t.buf));
-            }
-        }
-
         if max_ticks > 0 && g_tick + 1 >= max_ticks {
             zx_core::log::info(format!("录屏达到设定上限 {} 秒，自动完成", cfg.max_seconds));
             break;
