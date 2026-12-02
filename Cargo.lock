@@ -49,7 +49,7 @@ checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
 name = "appicon"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "backhand",
  "bzip2",
@@ -376,7 +376,7 @@ dependencies = [
 
 [[package]]
 name = "capture"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "gif 0.14.2",
  "image",
@@ -487,7 +487,7 @@ dependencies = [
 
 [[package]]
 name = "clipboard"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "base64 0.21.7",
  "regex-lite",
@@ -1411,7 +1411,7 @@ dependencies = [
 
 [[package]]
 name = "gesture"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "windows 0.58.0",
  "zx-core",
@@ -1963,7 +1963,7 @@ checksum = "65b27460c2c92b037f3f94c538ed9a3342f3fdf923606781629ccb35f82d042a"
 
 [[package]]
 name = "imgbed"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "base64 0.21.7",
  "png 0.18.1",
@@ -1980,7 +1980,7 @@ dependencies = [
 
 [[package]]
 name = "imgconv"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "image",
  "libwebp-sys",
@@ -3218,7 +3218,7 @@ dependencies = [
 
 [[package]]
 name = "quicklook"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "flate2",
  "quick-xml 0.37.5",
@@ -4227,7 +4227,7 @@ checksum = "61c41af27dd6d1e27b1b16b489db798443478cef1f06a660c96db617ba5de3b1"
 
 [[package]]
 name = "taskmon"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "libloading",
  "serde_json",
@@ -4598,7 +4598,7 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
 name = "tip"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "windows 0.58.0",
  "zx-core",
@@ -5888,7 +5888,7 @@ dependencies = [
 
 [[package]]
 name = "zhuxia"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "appicon",
  "base64 0.21.7",
@@ -6002,7 +6002,7 @@ dependencies = [
 
 [[package]]
 name = "zx-core"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "serde",
  "serde_yaml",
@@ -6011,7 +6011,7 @@ dependencies = [
 
 [[package]]
 name = "zx-media"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "libwebp-sys",
  "png 0.18.1",
@@ -6020,7 +6020,7 @@ dependencies = [
 
 [[package]]
 name = "zx-ui"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "windows 0.58.0",
  "zx-core",
