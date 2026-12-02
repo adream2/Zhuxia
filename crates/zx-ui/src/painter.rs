@@ -318,6 +318,71 @@ impl Canvas {
         }
     }
 
+    /// 矩形裁剪（内容区滚动/缩放用）：先裁，再画，最后 `reset_clip`。
+    /// 圆角为 0 时**不要**用 `clip_round`——退化路径会在角上留白点。
+    pub fn clip_rect(&mut self, x: f32, y: f32, w: f32, h: f32) {
+        if w <= 0.0 || h <= 0.0 { return; }
+        unsafe {
+            GdipSetClipRect(self.g, x, y, w, h, CombineModeReplace);
+        }
+    }
+
+    /// 从屏幕 (x, y) 抓一块同尺寸内容进来（做「磨砂背景」用）。
+    ///
+    /// 抓下来的屏幕像素 alpha=0，必须手动补成不透明——否则这块画布作为
+    /// PARGB 图再被 draw_canvas 画出去时会整体透明。
+    pub fn capture_from_screen(&mut self, x: i32, y: i32) {
+        unsafe {
+            let screen = GetDC(None);
+            let _ = BitBlt(self.memdc, 0, 0, self.w, self.h, screen, x, y, SRCCOPY);
+            ReleaseDC(None, screen);
+        }
+        let px = self.pixels_mut();
+        for i in (3..px.len()).step_by(4) {
+            px[i] = 255;
+        }
+    }
+
+    /// 从屏幕抓一块区域并**直接缩到本画布尺寸**（磨砂背景用）。
+    ///
+    /// 比「先抓一张全窗大小的位图再缩放」省一次整窗 DIB 分配和一次全尺寸
+    /// GDI+ 绘制：抓 1/40 的小图时几乎不花时间，放大那步本来也要做。
+    pub fn capture_from_screen_scaled(&mut self, sx: i32, sy: i32, sw: i32, sh: i32) {
+        if sw <= 0 || sh <= 0 {
+            return;
+        }
+        unsafe {
+            let screen = GetDC(None);
+            let _ = SetStretchBltMode(self.memdc, HALFTONE);
+            let _ = SetBrushOrgEx(self.memdc, 0, 0, None);
+            let _ = StretchBlt(
+                self.memdc, 0, 0, self.w, self.h, screen, sx, sy, sw, sh, SRCCOPY,
+            );
+            ReleaseDC(None, screen);
+        }
+        let px = self.pixels_mut();
+        for i in (3..px.len()).step_by(4) {
+            px[i] = 255;
+        }
+    }
+
+    /// 改像素偏移模式。文字要传 0（PixelOffsetModeNone）：默认的 Half 会把
+    /// 每个字形平移半个像素，小字号笔画被摊成两层灰。
+    pub fn set_pixel_offset(&mut self, mode: i32) {
+        unsafe { GdipSetPixelOffsetMode(self.g, PixelOffsetMode(mode)); }
+    }
+
+    /// 改文本渲染提示。桌面软件默认的灰度 AA 会把小字号等宽文本摊薄成浅灰；
+    /// 不透明画布上用 ClearType（5）能显著提高笔画实心度。
+    pub fn set_text_hint(&mut self, hint: i32) {
+        unsafe { GdipSetTextRenderingHint(self.g, TextRenderingHint(hint)); }
+    }
+
+    /// 改插值模式（图片缩放用：双线性比 HighQualityBicubic 快一个数量级）。
+    pub fn set_interp(&mut self, mode: i32) {
+        unsafe { GdipSetInterpolationMode(self.g, InterpolationMode(mode)); }
+    }
+
     pub fn reset_clip(&mut self) {
         unsafe { GdipResetClip(self.g); }
     }
@@ -755,6 +820,12 @@ fn png_encoder_clsid() -> Option<windows::core::GUID> {
 /// 给窗口加圆角区域（分层窗口也可用，用来裁掉窗口四角的硬边）。
 pub fn set_round_region(hwnd: HWND, w: i32, h: i32, radius: i32) {
     unsafe {
+        // w/h 为 0 表示「清掉裁剪区域，交给 DWM 圆角」。
+        // 直接 CreateRoundRectRgn(0,0,1,1) 会得到 1×1 的窗口区域——窗口看起来直接消失。
+        if w <= 0 || h <= 0 {
+            let _ = SetWindowRgn(hwnd, None, true);
+            return;
+        }
         let rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, radius * 2, radius * 2);
         let _ = SetWindowRgn(hwnd, rgn, true);
     }

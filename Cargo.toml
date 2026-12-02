@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/zx-core", "crates/zx-ui", "crates/taskmon", "crates/clipboard", "crates/capture", "crates/gesture", "crates/imgconv", "crates/appicon", "crates/zx-media", "crates/imgbed", "crates/zhuxia"]
+members = ["crates/zx-core", "crates/zx-ui", "crates/taskmon", "crates/clipboard", "crates/capture", "crates/gesture", "crates/imgconv", "crates/appicon", "crates/zx-media", "crates/imgbed", "crates/quicklook", "crates/zhuxia"]
 
 [workspace.package]
 version = "0.0.3"
@@ -12,6 +12,8 @@ repository = "https://github.com/adream2/Zhuxia"
 [workspace.dependencies]
 zx-core = { path = "crates/zx-core" }
 zx-ui = { path = "crates/zx-ui" }
+zx-media = { path = "crates/zx-media" }
+quicklook = { path = "crates/quicklook" }
 serde = { version = "1", features = ["derive"] }
 serde_yaml = "0.9"
 serde_json = "1"

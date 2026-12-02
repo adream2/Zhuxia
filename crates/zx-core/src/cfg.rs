@@ -548,6 +548,21 @@ pub struct AppIconCfg {
     pub overwrite: Option<bool>,
 }
 
+/// 快速预览模块的配置（第九模块）。整段可缺省。
+///
+/// 资源管理器里选中文件按空格 → 弹原生预览浮窗；空格 / Esc 关闭，
+/// 方向键在同目录文件间切换，Enter 用默认程序打开。
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct QuickLookCfg {
+    /// 是否启用空格预览。
+    pub enabled: Option<bool>,
+    /// 预览窗最大宽度（逻辑像素，400–1600，默认 960）。
+    pub max_width: Option<u32>,
+    /// 预览窗最大高度（逻辑像素，300–1200，默认 640）。
+    pub max_height: Option<u32>,
+}
+
 /// 图床模块的配置（第八模块）。
 ///
 /// 三个页面（上传 / 图片 / 设置）共用这一份；平台私有字段放 `providers`，用通用 map 存，
@@ -729,6 +744,15 @@ pub struct AppIconSettings {
     pub ico_sizes: Vec<u32>,
     pub out_dir: Option<PathBuf>,
     pub overwrite: bool,
+}
+
+/// 解析后的快速预览配置（代码只读这一份）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct QuickLookSettings {
+    pub enabled: bool,
+    /// 预览窗内容区最大宽高（逻辑像素）。
+    pub max_width: i32,
+    pub max_height: i32,
 }
 
 /// 解析后的转换配置（代码只读这一份）。
@@ -1040,6 +1064,9 @@ pub struct Settings {
 
     /// 图床模块（第八模块）。同样整段可缺省。
     pub imgbed: Option<ImgBedCfg>,
+
+    /// 快速预览模块（第九模块）。同样整段可缺省。
+    pub quicklook: Option<QuickLookCfg>,
 }
 
 impl Settings {
@@ -1128,6 +1155,16 @@ impl Settings {
             overwrite: c.overwrite == Some(true),
             out_dir: if dir.is_empty() { None } else { Some(PathBuf::from(dir)) },
             ico_sizes: clean_ico_sizes(c.ico_sizes.unwrap_or_default()),
+        }
+    }
+
+    /// 快速预览模块的生效配置。缺省：启用、最大 960×640。
+    pub fn quicklook(&self) -> QuickLookSettings {
+        let c = self.quicklook.clone().unwrap_or_default();
+        QuickLookSettings {
+            enabled: c.enabled != Some(false),
+            max_width: c.max_width.unwrap_or(1200).clamp(400, 1600) as i32,
+            max_height: c.max_height.unwrap_or(980).clamp(300, 1200) as i32,
         }
     }
 

@@ -25,6 +25,7 @@ const HINTS = {
   gesture: ["按住右键划一笔：方向 + 滚轮 → 动作", "规则改动 1 秒内生效"],
   imgconv: ["选文件直接转，或右键图片就地换格式", "改动下次转换生效"],
   appicon: ["选程序/安装包直接取图标", "PNG / ICO / 全尺寸"],
+  quicklook: ["资源管理器里按空格直接看文件", "图片 / PDF / 音视频 / 压缩包"],
   imgbed: ["上传 / 图片 / 设置 —— 顶部切换", "GitHub / S3 / WebDAV / 自定义"],
   devtools: ["JSON / 编码 / 时间戳 / 正则 / 哈希 / UUID / 颜色 / JWT", "全部本地计算，不联网、不落盘"],
   record: ["视频与 GIF 录制 · 摄像头合成", "改动立即生效"],
@@ -40,6 +41,7 @@ const SCOPES = {
   gesture:   { cmd: "gesture_patch",   apply: (r) => { S.gesture = r; } },
   imgconv:   { cmd: "imgconv_patch",   apply: (r) => { S.imgconv = r; } },
   appicon:   { cmd: "appicon_patch",   apply: (r) => { S.appicon = r; } },
+  quicklook: { cmd: "quicklook_patch", apply: (r) => { S.quicklook = r; } },
   clipboard: { cmd: "clipboard_patch", apply: (r) => { S.clipboard = r; } },
   capture:   { cmd: "capture_patch",   apply: (r) => { S.capture = r; } },
   record:    { cmd: "record_patch",    apply: (r) => { S.capture.record = r; } },
@@ -88,7 +90,7 @@ const ipatch = (obj) => save("imgconv", obj);
 const apatch = (obj) => save("appicon", obj);
 
 /* ---------- 渲染 ---------- */
-const PAGES = { general: pageGeneral, appearance: pageAppearance, sampling: pageSampling, traffic: pageTraffic, clipboard: pageClipboard, capture: pageCapture, record: pageRecord, gesture: pageGesture, imgconv: pageImgconv, appicon: pageAppicon, imgbed: pageImgbed, devtools: pageDevtools, about: pageAbout };
+const PAGES = { general: pageGeneral, appearance: pageAppearance, sampling: pageSampling, traffic: pageTraffic, clipboard: pageClipboard, capture: pageCapture, record: pageRecord, gesture: pageGesture, imgconv: pageImgconv, appicon: pageAppicon, quicklook: pageQuicklook, imgbed: pageImgbed, devtools: pageDevtools, about: pageAbout };
 
 // 上一次真正画出来的是哪一页：用来区分"同一页里重画"（要保住滚动位置）和
 // "切到了另一页"（必须回到顶部——否则在长页面滚到一半，切过去也是半中腰）

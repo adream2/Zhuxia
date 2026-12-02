@@ -60,12 +60,23 @@ pub fn create_window(
     unsafe {
         let cls = wide(class);
         let t = wide(title);
-        let hinst = GetModuleHandleW(None).ok()?;
-        let hwnd = CreateWindowExW(
+        let Ok(hinst) = GetModuleHandleW(None) else {
+            zx_core::log::warn("create_window：GetModuleHandleW 失败");
+            return None;
+        };
+        match CreateWindowExW(
             ex_style, PCWSTR(cls.as_ptr()), PCWSTR(t.as_ptr()), style,
             0, 0, w.max(1), h.max(1), None, None, hinst, None,
-        ).ok()?;
-        Some(hwnd)
+        ) {
+            Ok(hwnd) => Some(hwnd),
+            Err(e) => {
+                zx_core::log::warn(format!(
+                    "create_window 失败：{e}（class={class}，err={:?}）",
+                    windows::Win32::Foundation::GetLastError()
+                ));
+                None
+            }
+        }
     }
 }
 

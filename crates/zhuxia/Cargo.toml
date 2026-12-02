@@ -20,6 +20,7 @@ imgconv = { path = "../imgconv" }
 appicon = { path = "../appicon" }
 imgbed = { path = "../imgbed" }
 zx-media = { path = "../zx-media" }
+quicklook = { path = "../quicklook" }
 
 [dependencies.windows]
 version = "0.58"

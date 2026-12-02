@@ -1,0 +1,62 @@
+[package]
+name = "quicklook"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+zx-core.workspace = true
+zx-ui.workspace = true
+zx-media.workspace = true
+
+# 压缩包目录预览：只读 zip 家族（zip/jar/apk/ipa…），不碰 rar/7z。
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+# 压缩包预览补齐常见格式：7z（纯 Rust）、tar / tar.gz（纯 Rust）。
+# rar 没有可再分发的纯 Rust 解析器，仍走信息卡。
+sevenz-rust = { version = "0.6", default-features = false }
+tar = "0.4"
+# RAR：unrar 库只做解压（其许可禁止用于实现 RAR 压缩器，解压用途合规）。
+unrar = { version = "0.5", default-features = false }
+# SVG 矢量渲染（纯 Rust：usvg + tiny-skia）。文本需要系统字体，走 fontdb。
+quick-xml = "0.37"
+resvg = { version = "0.45", default-features = false, features = ["text", "system-fonts", "raster-images"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+
+# PDF 用系统自带的 Windows.Data.Pdf（Win8.1+，覆盖 Win10 目标），不引第三方渲染库。
+# 音视频用 MFPlay（Win7+ 就有），EVR 直接把画面画进预览窗，免自己搭解码管线。
+
+[dependencies.windows]
+version = "0.58"
+features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Gdi",
+  "Win32_Graphics_GdiPlus",
+  "Win32_Graphics_Imaging",
+  "Win32_Graphics_Dwm",
+  "Win32_Globalization",
+  "Win32_UI_WindowsAndMessaging",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_Shell",
+  "Win32_UI_Shell_Common",
+  "Win32_UI_Shell_PropertiesSystem",
+  "Win32_UI_Controls",
+  "Win32_System_Com",
+  "Win32_System_Registry",
+  "Win32_System_Diagnostics_ToolHelp",
+  "Win32_System_Com_StructuredStorage",
+  "Win32_System_DataExchange",
+  "Win32_System_Ole",
+  "Win32_System_Variant",
+  "Win32_System_Threading",
+  "Win32_System_Time",
+  "Win32_System_Memory",
+  "Win32_Storage_FileSystem",
+  "Win32_Media_MediaFoundation",
+  "Data_Pdf",
+  "Foundation",
+  "Storage",
+  "Storage_Streams",
+]
+
+[dev-dependencies]
+windows = { version = "0.58", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_Storage_Xps"] }

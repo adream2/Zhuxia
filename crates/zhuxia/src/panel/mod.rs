@@ -14,6 +14,7 @@ mod state;
 mod traffic;
 mod imgconv;
 mod appicon;
+mod quicklook;
 mod imgbed;
 mod capture;
 mod clipboard;
@@ -156,6 +157,7 @@ pub fn run() {
             gesture::gesture_patch,
             imgconv::imgconv_patch, imgconv::imgconv_menu, imgconv::imgconv_pick, imgconv::imgconv_run,
             appicon::appicon_patch, appicon::appicon_menu, appicon::appicon_pick, appicon::appicon_run,
+            quicklook::quicklook_patch,
             imgbed::imgbed_state, imgbed::imgbed_patch, imgbed::imgbed_provider_patch, imgbed::imgbed_secret_set,
             imgbed::imgbed_secret_clear, imgbed::imgbed_test, imgbed::imgbed_upload_test, imgbed::ib_pick_files,
             imgbed::ib_preview, imgbed::ib_upload_paths, imgbed::ib_upload_b64, imgbed::ib_clipboard,

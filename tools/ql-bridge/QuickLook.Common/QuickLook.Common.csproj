@@ -1,0 +1,35 @@
+<Project Sdk="Microsoft.NET.Sdk.WindowsDesktop">
+
+  <!--
+    QuickLook 插件的契约程序集（干净室兼容实现）。
+    插件 dll 编译时引用 `QuickLook.Common`，加载时按程序集简单名绑定，
+    所以这里只要同名、同命名空间、同签名，插件就能在我们自己的宿主里跑。
+    AssemblyVersion 对齐官方 4.6.0（插件可能带版本约束）。
+  -->
+  <PropertyGroup>
+    <TargetFramework>net48</TargetFramework>
+    <AssemblyName>QuickLook.Common</AssemblyName>
+    <RootNamespace>QuickLook.Common</RootNamespace>
+    <LangVersion>latest</LangVersion>
+    <AssemblyVersion>4.6.0.0</AssemblyVersion>
+    <FileVersion>4.6.0.0</FileVersion>
+    <Company>Zhuxia</Company>
+    <Product>QuickLook.Common 兼容层</Product>
+    <Description>Clean-room implementation of the QuickLook.Common plugin contract.</Description>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <EnableDefaultCompileItems>true</EnableDefaultCompileItems>
+    <UseWPF>true</UseWPF>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" Version="1.0.3" PrivateAssets="all" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- Size 在 WindowsBase；其余是 WPF 控件类型 -->
+    <Reference Include="WindowsBase" />
+    <Reference Include="PresentationCore" />
+    <Reference Include="PresentationFramework" />
+  </ItemGroup>
+
+</Project>

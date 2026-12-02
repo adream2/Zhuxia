@@ -1,0 +1,4 @@
+<!-- 深色版样式字典（占位）。插件的 Theme 切换可能合并它。 -->
+<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+</ResourceDictionary>

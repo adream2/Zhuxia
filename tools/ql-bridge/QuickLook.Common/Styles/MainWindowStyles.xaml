@@ -1,0 +1,76 @@
+<!--
+  兼容 QuickLook.Common/Styles/MainWindowStyles.xaml。
+  插件会这样合并它：Source="/QuickLook.Common;component/Styles/MainWindowStyles.xaml"
+
+  官方那份定义了标题栏/关闭按钮的一整套 key（实测 ImageViewer 会直接引用
+  CaptionButtonStyle，缺了就抛「无法找到名为 CaptionButtonStyle 的资源」）。
+  这里按官方公开的 key 名给一份等价的最小实现——只保证 key 存在且类型正确，
+  不复刻其外观（我们的宿主窗口是自绘的，这些样式基本用不到）。
+-->
+<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                    xmlns:sys="clr-namespace:System;assembly=mscorlib">
+
+  <!-- 尺寸/留白 -->
+  <Thickness x:Key="MainWindowShadowMarginThickness">0</Thickness>
+  <Thickness x:Key="MainWindowResizeThickness">0</Thickness>
+  <sys:Double x:Key="MainWindowCaptionHeight">32</sys:Double>
+
+  <!-- 颜色 -->
+  <SolidColorBrush x:Key="MainWindowBackground" Color="#F4F4F6" />
+  <SolidColorBrush x:Key="MainWindowBackgroundNoTransparent" Color="#F4F4F6" />
+  <SolidColorBrush x:Key="WindowTextForeground" Color="#1D1D1F" />
+  <SolidColorBrush x:Key="WindowTextForegroundAlternative" Color="#6E6E73" />
+  <SolidColorBrush x:Key="CaptionBackground" Color="#00FFFFFF" />
+  <SolidColorBrush x:Key="CaptionTextHoverBorder" Color="#1F000000" />
+  <SolidColorBrush x:Key="CaptionButtonIconForeground" Color="#86868B" />
+  <SolidColorBrush x:Key="CaptionButtonHoverBackground" Color="#14000000" />
+  <SolidColorBrush x:Key="CaptionButtonPressBackground" Color="#1F000000" />
+  <SolidColorBrush x:Key="CaptionCloseButtonHoverForeground" Color="#FFFFFF" />
+  <SolidColorBrush x:Key="CaptionCloseButtonHoverBackground" Color="#E5484D" />
+  <SolidColorBrush x:Key="CaptionCloseButtonPressBackground" Color="#C93A3F" />
+
+  <!-- 标题栏按钮样式 -->
+  <Style x:Key="CaptionButtonBaseStyle" TargetType="{x:Type Button}">
+    <Setter Property="Width" Value="32" />
+    <Setter Property="Height" Value="28" />
+    <Setter Property="Background" Value="Transparent" />
+    <Setter Property="BorderThickness" Value="0" />
+    <Setter Property="Foreground" Value="{StaticResource CaptionButtonIconForeground}" />
+    <Setter Property="Template">
+      <Setter.Value>
+        <ControlTemplate TargetType="{x:Type Button}">
+          <Border Background="{TemplateBinding Background}" CornerRadius="6">
+            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+          </Border>
+        </ControlTemplate>
+      </Setter.Value>
+    </Setter>
+    <Style.Triggers>
+      <Trigger Property="IsMouseOver" Value="True">
+        <Setter Property="Background" Value="{StaticResource CaptionButtonHoverBackground}" />
+      </Trigger>
+      <Trigger Property="IsPressed" Value="True">
+        <Setter Property="Background" Value="{StaticResource CaptionButtonPressBackground}" />
+      </Trigger>
+    </Style.Triggers>
+  </Style>
+
+  <Style x:Key="CaptionTextButtonStyle" TargetType="{x:Type Button}" BasedOn="{StaticResource CaptionButtonBaseStyle}">
+    <Setter Property="Width" Value="Auto" />
+    <Setter Property="Padding" Value="10,0" />
+  </Style>
+
+  <!-- 旧版 key，插件里仍有引用 -->
+  <Style x:Key="CaptionButtonStyle" TargetType="{x:Type Button}" BasedOn="{StaticResource CaptionButtonBaseStyle}" />
+
+  <Style x:Key="CaptionCloseButtonStyle" TargetType="{x:Type Button}" BasedOn="{StaticResource CaptionButtonBaseStyle}">
+    <Style.Triggers>
+      <Trigger Property="IsMouseOver" Value="True">
+        <Setter Property="Background" Value="{StaticResource CaptionCloseButtonHoverBackground}" />
+        <Setter Property="Foreground" Value="{StaticResource CaptionCloseButtonHoverForeground}" />
+      </Trigger>
+    </Style.Triggers>
+  </Style>
+
+</ResourceDictionary>
