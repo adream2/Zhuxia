@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/zx-core", "crates/zx-ui", "crates/taskmon", "crates/clipboard", "crates/capture", "crates/gesture", "crates/imgconv", "crates/appicon", "crates/zx-media", "crates/imgbed", "crates/quicklook", "crates/zhuxia"]
+members = ["crates/zx-core", "crates/zx-ui", "crates/taskmon", "crates/clipboard", "crates/capture", "crates/gesture", "crates/imgconv", "crates/appicon", "crates/zx-media", "crates/imgbed", "crates/quicklook", "crates/tip", "crates/zhuxia"]
 
 [workspace.package]
 version = "0.0.3"

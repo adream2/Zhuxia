@@ -54,7 +54,11 @@ pub fn install() {
     // 快速预览：资源管理器里按空格弹原生预览浮窗（模块内部自带触发钩子与预览窗线程）。
     quicklook::start();
 
+    // 输入法提示：光标旁闪一下中/英、全半角、标点与锁定键。
+    // 它自带独立的键盘钩子与提示窗线程，与按键回显互不影响。
+    tip::start();
+
     zx_core::log::info(
-        "已装载模块：taskmon（任务栏系统监视）、clipboard（剪贴板历史）、capture（截图贴图）、gesture（鼠标手势）、imgconv（图片格式转换）、appicon（图标提取）、imgbed（多平台图床：GitHub / S3 / WebDAV / 自定义 HTTP）、quicklook（快速预览：空格预览）",
+        "已装载模块：taskmon（任务栏系统监视）、clipboard（剪贴板历史）、capture（截图贴图）、gesture（鼠标手势）、imgconv（图片格式转换）、appicon（图标提取）、imgbed（多平台图床：GitHub / S3 / WebDAV / 自定义 HTTP）、quicklook（快速预览：空格预览）、tip（输入法提示：中英 / 全半角 / 标点 / 锁定键）",
     );
 }

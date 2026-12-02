@@ -510,6 +510,40 @@ pub struct KeyEchoCfg {
     pub font_size: Option<i32>,
 }
 
+/// 输入法提示（ImTip 式）：光标旁显示中/英、全/半角、标点与锁定键。
+///
+/// 与按键回显分开配置：回显的是"按了什么"，提示的是"当前输入状态"，
+/// 两者可以各自开关、各自定位。
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct TipCfg {
+    pub enabled: Option<bool>,
+    /// 显示输入法中/英（默认开）。
+    pub show_ime: Option<bool>,
+    /// 全角 / 半角（默认关：多数人不用）。
+    pub show_shape: Option<bool>,
+    /// 中文 / 英文标点（默认关）。
+    pub show_punct: Option<bool>,
+    /// Caps / Num / Scroll（默认开）。
+    pub show_locks: Option<bool>,
+    /// `sticky`（默认：贴着输入光标常驻，跟着光标走）/ `flash`（状态变化时闪一下就走）。
+    pub mode: Option<String>,
+    /// 没有可见输入光标时怎么办：`hide`（默认）/ `corner`（在屏幕下中常驻，兜底用）。
+    pub no_caret: Option<String>,
+    /// 卡片相对光标的位置：`right`（默认，贴光标右侧）/ `above`（上方）/ `below`（下方）。
+    pub anchor: Option<String>,
+    /// 卡片跟谁走：`caret`（默认，跟输入光标）/ `mouse`（跟鼠标；contenteditable 拿不到光标时用）。
+    pub follow: Option<String>,
+    /// flash 模式的位置：`caret`（默认）/ `top-center` 等六个固定位置。
+    pub position: Option<String>,
+    /// 停留时长（毫秒），默认 1500。
+    pub duration_ms: Option<u32>,
+    /// 字号（逻辑像素），默认 13。
+    pub font_size: Option<i32>,
+    /// 手动呼出热键，默认 `Ctrl+Alt+I`；空串 = 不注册。
+    pub hotkey: Option<String>,
+}
+
 /// 图片格式转换模块的配置（第五模块）。整段可缺省。
 ///
 /// 只存"用户改过"的项（与全文件一致）；`Option` 才能区分"没写过"和"写了 false"。
@@ -902,6 +936,52 @@ impl Default for KeyEchoSettings {
     }
 }
 
+/// 输入法提示解析后的配置（代码只读这一份，边界值已夹紧）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct TipSettings {
+    pub enabled: bool,
+    pub show_ime: bool,
+    pub show_shape: bool,
+    pub show_punct: bool,
+    pub show_locks: bool,
+    /// 常驻跟随光标（true）/ 变化时闪一下（false）。
+    pub sticky: bool,
+    /// 没有可见光标时是否退回屏幕角落常驻。
+    pub corner_fallback: bool,
+    /// 卡片相对光标的位置：`right` / `above` / `below`。
+    pub anchor: &'static str,
+    /// `caret`（跟输入光标）/ `mouse`（跟鼠标）。
+    pub follow: &'static str,
+    /// 闪一下时用的位置：`caret` 或六个固定位置之一。
+    pub position: &'static str,
+    pub duration_ms: u32,
+    pub font_size: i32,
+    pub hotkey: String,
+}
+
+impl Default for TipSettings {
+    fn default() -> Self {
+        TipSettings {
+            // 默认开：它的作用就是"不用主动看也知道现在是不是中文输入"，
+            // 默认关闭等于这个功能不存在（与快速预览的缺省语义一致）。
+            enabled: true,
+            show_ime: true,
+            show_shape: false,
+            show_punct: false,
+            show_locks: true,
+            // 默认常驻跟随：闪一下太容易错过，用户要的是"随时看得见现在是什么状态"。
+            sticky: true,
+            corner_fallback: false,
+            anchor: "right",
+            follow: "caret",
+            position: "caret",
+            duration_ms: 1500,
+            font_size: 13,
+            hotkey: "Ctrl+Alt+I".into(),
+        }
+    }
+}
+
 /// 解析后的手势配置：代码只读这一份。
 #[derive(Clone, Debug, PartialEq)]
 pub struct GestureSettings {
@@ -982,6 +1062,54 @@ fn parse_key_echo(c: Option<&KeyEchoCfg>) -> KeyEchoSettings {
         position,
         duration_ms: c.duration_ms.unwrap_or(d.duration_ms).clamp(400, 6000),
         font_size: c.font_size.unwrap_or(d.font_size).clamp(9, 32),
+    }
+}
+
+fn parse_tip(c: Option<&TipCfg>) -> TipSettings {
+    let d = TipSettings::default();
+    let Some(c) = c else { return d };
+    // 位置：认不出来的值退回"跟随光标"，宁可跟随也不要跳到角落。
+    let position = match c.position.as_deref().map(|v| v.trim()) {
+        Some("top-center") => "top-center",
+        Some("top-left") => "top-left",
+        Some("top-right") => "top-right",
+        Some("bottom-left") => "bottom-left",
+        Some("bottom-right") => "bottom-right",
+        Some("bottom-center") => "bottom-center",
+        _ => "caret",
+    };
+    let hotkey = c
+        .hotkey
+        .as_deref()
+        .map(|s| s.trim().to_string())
+        // 显式写 `hotkey: ""` 就是"不要热键"，只有缺省才用默认值。
+        .unwrap_or_else(|| d.hotkey.clone());
+    // 显示方式：只有明确写 `flash` 才退回"闪一下"，其余（含写错）都按常驻跟随。
+    let sticky = !matches!(c.mode.as_deref().map(|v| v.trim()), Some("flash"));
+    let corner_fallback = matches!(c.no_caret.as_deref().map(|v| v.trim()), Some("corner"));
+    let anchor = match c.anchor.as_deref().map(|v| v.trim()) {
+        Some("above") => "above",
+        Some("below") => "below",
+        _ => "right",
+    };
+    let follow = match c.follow.as_deref().map(|v| v.trim()) {
+        Some("mouse") => "mouse",
+        _ => "caret",
+    };
+    TipSettings {
+        enabled: c.enabled != Some(false),
+        show_ime: c.show_ime != Some(false),
+        show_shape: c.show_shape == Some(true),
+        show_punct: c.show_punct == Some(true),
+        show_locks: c.show_locks != Some(false),
+        sticky,
+        corner_fallback,
+        anchor,
+        follow,
+        position,
+        duration_ms: c.duration_ms.unwrap_or(d.duration_ms).clamp(400, 6000),
+        font_size: c.font_size.unwrap_or(d.font_size).clamp(9, 32),
+        hotkey,
     }
 }
 
@@ -1067,6 +1195,9 @@ pub struct Settings {
 
     /// 快速预览模块（第九模块）。同样整段可缺省。
     pub quicklook: Option<QuickLookCfg>,
+
+    /// 输入法提示模块（第十模块）。同样整段可缺省。
+    pub tip: Option<TipCfg>,
 }
 
 impl Settings {
@@ -1166,6 +1297,11 @@ impl Settings {
             max_width: c.max_width.unwrap_or(1200).clamp(400, 1600) as i32,
             max_height: c.max_height.unwrap_or(980).clamp(300, 1200) as i32,
         }
+    }
+
+    /// 输入法提示模块的生效配置（边界值在这里夹紧一次，绘制侧不再判）。
+    pub fn tip(&self) -> TipSettings {
+        parse_tip(self.tip.as_ref())
     }
 
     /// 图床模块的生效配置。缺省：启用、GitHub、WebP/82/长边 2560、Markdown、自动复制、

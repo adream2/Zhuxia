@@ -23,6 +23,7 @@ pub use cfg::{
     AppIconCfg, AppIconSettings,
     ImgBedBrowserCfg, ImgBedCfg, ImgBedCopyCfg, ImgBedSettings, ImgBedUploadCfg,
     ImgConvCfg, ImgConvSettings,
+    TipCfg, TipSettings,
     GpuTaskbarContent, GpuTempUnit, MetricDisplayMode, RecordCamera, RecordCameraCfg, RecordCfg, RecordFormat, RecordLayout,
     RecordLayoutCfg, RecordSettings, Settings, Theme,
 };

@@ -1,7 +1,7 @@
 //! 托盘图标：常驻入口，也是"任务栏条万一不见了"时的兜底。
 //!
-//! 左键单击 = 立即截图；右键 = 固定五项菜单：
-//! 打开设置 / 启停鼠标手势 / 启停按键回显 / 图床 / 退出。
+//! 左键单击 = 立即截图；右键 = 固定菜单：
+//! 打开设置 / 启停鼠标手势 / 启停按键回显 / 启停输入法提示 / 图床 / 退出。
 //! 监听 explorer 的 `TaskbarCreated`，explorer 重启后自动补上图标。
 
 use std::cell::RefCell;
@@ -31,6 +31,7 @@ const ID_GESTURE: u32 = 301;
 const ID_KEYECHO: u32 = 302;
 const ID_IMGBED: u32 = 303;
 const ID_QUIT: u32 = 304;
+const ID_TIP: u32 = 305;
 
 static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
 /// 是否成功切到 NOTIFYICON_VERSION_4。失败时退回传统消息语义。
@@ -224,6 +225,7 @@ fn show_menu(hwnd: HWND, x: i32, y: i32) {
         ("鼠标手势（已启用）".to_string(), true)
     };
     let keyecho_label = format!("按键回显（{}）", if st.key_echo { "已开启" } else { "已关闭" });
+    let tip_label = format!("输入法提示（{}）", if st.tip_enabled { "已开启" } else { "已关闭" });
     let imgbed_label = if !st.imgbed_enabled {
         "图床（已停用）".to_string()
     } else if st.imgbed_configured {
@@ -239,6 +241,7 @@ fn show_menu(hwnd: HWND, x: i32, y: i32) {
             .checked(gesture_checked)
             .enabled(st.gesture_enabled),
         Item::new(ID_KEYECHO, keyecho_label).checked(st.key_echo),
+        Item::new(ID_TIP, tip_label).checked(st.tip_enabled),
         // 图床是“打开设置里那一页”，不是开关；用文字表达状态，不画勾选，
         // 免得看起来像点了会切换。
         Item::new(ID_IMGBED, imgbed_label),
@@ -249,6 +252,7 @@ fn show_menu(hwnd: HWND, x: i32, y: i32) {
         ID_SETTINGS => crate::open_settings(),
         ID_GESTURE => crate::run_action("toggle-gesture"),
         ID_KEYECHO => crate::run_action("toggle-keyecho"),
+        ID_TIP => crate::run_action("toggle-tip"),
         ID_IMGBED => crate::run_action("imgbed"),
         ID_QUIT => crate::app::exit(),
         _ => {}

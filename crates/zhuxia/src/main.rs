@@ -197,6 +197,44 @@ fn main() {
         std::process::exit(0);
     }
 
+    // 输入法提示探针：把当前前台窗口的输入法/锁定键状态打成一行，不改配置、不弹窗。
+    // 排查「为什么不提示」时先看它——有输入法上下文才谈得上中/英。
+    if std::env::args().any(|a| a == "--tip-probe") {
+        zx_ui::window::init_dpi();
+        let _ = zx_core::cfg::load();
+        println!("{}", tip::probe());
+        std::process::exit(0);
+    }
+
+    // 只跑输入法提示模块（调试"贴光标常驻"用）：不装其它模块、不提权，跑 N 秒退出。
+    // 例：`zhuxia.exe --tip-run 60` 然后在记事本里打字，观察卡片是否跟着光标走。
+    if let Some(i) = std::env::args().position(|a| a == "--tip-run") {
+        zx_ui::window::init_dpi();
+        let _ = zx_core::cfg::load();
+        let secs: u64 = std::env::args()
+            .nth(i + 1)
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(20);
+        tip::start();
+        std::thread::sleep(std::time::Duration::from_secs(secs));
+        std::process::exit(0);
+    }
+
+    // 输入法提示自检：不依赖真实输入法，直接画一张样张（中 / 全角 / 中文标点 / 大写），
+    // 2 秒后自动退出。验证「分层窗能上屏 + 内容能画出来」这条链路。
+    if std::env::args().any(|a| a == "--tip-selftest") {
+        zx_ui::window::init_dpi();
+        let _ = zx_core::cfg::load();
+        tip::start();
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        if !tip::preview_sample() {
+            zx_core::log::warn("输入法提示自检失败：提示窗没建起来");
+            std::process::exit(1);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2200));
+        std::process::exit(0);
+    }
+
     // 截图自检：抓一帧 → 合成 → PNG 存盘，不弹窗口、不碰剪贴板。
     // 放在提权闸门之前：它只读屏幕，普通权限就够。
     if std::env::args().any(|a| a == "--capture-selftest") {
@@ -315,6 +353,8 @@ fn main() {
         // 托盘开关：手势用运行期暂停（enabled 只在启动时读一次），回显独立切换。
         "toggle-gesture" => gesture::set_paused(!gesture::paused()),
         "toggle-keyecho" => gesture::set_key_echo_enabled(!gesture::key_echo_enabled()),
+        // 输入法提示：独立小工具，写回配置后立即生效（不需要重启）。
+        "toggle-tip" => tip::set_enabled(!tip::is_enabled()),
         // 图床是设置里的一页，不再是独立窗口：直接开设置并跳过去
         "imgbed" => { let _ = crate::panel::open_page("imgbed"); }
         "imgbed-clip" => imgbed::upload_clipboard(),
@@ -335,6 +375,7 @@ fn main() {
             gesture_enabled: g.enabled,
             gesture_paused: g.paused,
             key_echo: g.key_echo.enabled,
+            tip_enabled: c.tip().enabled,
             imgbed_enabled: c.imgbed().enabled,
             imgbed_configured: imgbed::configured(),
             capture_enabled: c.capture().enabled,

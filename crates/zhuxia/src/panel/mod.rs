@@ -19,6 +19,7 @@ mod imgbed;
 mod capture;
 mod clipboard;
 mod gesture;
+mod tip;
 
 const WINDOW: &str = "settings";
 
@@ -155,6 +156,7 @@ pub fn run() {
             capture::record_open_dir, capture::record_audio_devices, capture::ocr_model_state, capture::ocr_model_progress,
             capture::ocr_model_download, capture::ocr_model_import, capture::ocr_model_remove,
             gesture::gesture_patch,
+            tip::tip_patch, tip::tip_preview,
             imgconv::imgconv_patch, imgconv::imgconv_menu, imgconv::imgconv_pick, imgconv::imgconv_run,
             appicon::appicon_patch, appicon::appicon_menu, appicon::appicon_pick, appicon::appicon_run,
             quicklook::quicklook_patch,

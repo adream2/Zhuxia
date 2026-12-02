@@ -85,6 +85,8 @@ pub struct TrayState {
     /// `gesture.paused`：运行期暂停，这个可以立即切换。
     pub gesture_paused: bool,
     pub key_echo: bool,
+    /// 输入法提示是否开启（运行期可切，无需重启）。
+    pub tip_enabled: bool,
     pub imgbed_enabled: bool,
     /// 图床是否已经填全了当前平台需要的字段（没配置时仍然可以进设置页）。
     pub imgbed_configured: bool,
@@ -108,6 +110,7 @@ pub fn tray_state() -> TrayState {
         gesture_enabled: g.enabled,
         gesture_paused: g.paused,
         key_echo: g.key_echo.enabled,
+        tip_enabled: c.tip().enabled,
         imgbed_enabled: c.imgbed().enabled,
         // 没注入宿主时无法判断字段是否填全，按"已配置"处理，避免误导为未配置。
         imgbed_configured: true,

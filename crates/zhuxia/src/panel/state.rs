@@ -9,6 +9,7 @@ use crate::panel::clipboard::clip_view;
 use crate::panel::gesture::{gesture_view, mode_str};
 use crate::panel::imgconv::imgconv_view;
 use crate::panel::quicklook::quicklook_view;
+use crate::panel::tip::tip_view;
 
 #[tauri::command]
 pub(crate) fn get_state() -> Value {
@@ -123,6 +124,7 @@ pub(crate) fn state_json() -> Value {
         "imgconv": imgconv_view(),
         "appicon": appicon_view(),
         "quicklook": quicklook_view(),
+        "tip": tip_view(),
         "runtime": rt,
     })
 }

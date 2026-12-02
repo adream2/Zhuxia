@@ -4597,6 +4597,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
+name = "tip"
+version = "0.0.3"
+dependencies = [
+ "windows 0.58.0",
+ "zx-core",
+ "zx-ui",
+]
+
+[[package]]
 name = "tokio"
 version = "1.54.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5895,6 +5904,7 @@ dependencies = [
  "taskmon",
  "tauri",
  "tauri-build",
+ "tip",
  "windows 0.58.0",
  "zx-core",
  "zx-media",
