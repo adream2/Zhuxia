@@ -279,7 +279,8 @@ unsafe fn read_rects(sa: *mut windows::Win32::System::Com::SAFEARRAY) -> Vec<(f6
         let n = (ub - lb + 1).max(0) as usize;
         if !data.is_null() && n >= 4 {
             let vals = std::slice::from_raw_parts(data as *const f64, n);
-            for c in vals.chunks_exact(4) {
+            // 不足 4 个 double 的尾巴由 as_chunks 的余数切片接住，和 chunks_exact 一样丢掉
+            for c in vals.as_chunks::<4>().0 {
                 out.push((c[0], c[1], c[2], c[3]));
             }
         }
