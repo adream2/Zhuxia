@@ -1,0 +1,9 @@
+# cargo-audit 配置。
+# 只压掉"读过代码、确认不可达"的那一条；其余告警继续报，
+# 让发布流水线里的 security audit 还有信号。
+[advisories]
+ignore = [
+  # sevenz-rust 的路径穿越在 decompress_impl 里；quicklook 只 open() 读归档头、
+  # 列条目给预览用，从不调用解压。不可达，等后续换 sevenz-rust2 再删这条。
+  "RUSTSEC-2026-0245",
+]

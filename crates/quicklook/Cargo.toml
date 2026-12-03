@@ -18,7 +18,7 @@ tar = "0.4"
 # RAR：unrar 库只做解压（其许可禁止用于实现 RAR 压缩器，解压用途合规）。
 unrar = { version = "0.5", default-features = false }
 # SVG 矢量渲染（纯 Rust：usvg + tiny-skia）。文本需要系统字体，走 fontdb。
-quick-xml = "0.37"
+quick-xml = "0.42"
 resvg = { version = "0.45", default-features = false, features = ["text", "system-fonts", "raster-images"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 

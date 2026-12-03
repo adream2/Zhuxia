@@ -28,6 +28,21 @@ use windows::Win32::Graphics::Gdi::{
     FW_NORMAL, HDC, HGDIOBJ, OUT_TT_PRECIS, TRANSPARENT,
 };
 
+/// quick-xml 0.42 起，`&amp;` 这类引用不再是 Text 里的一段，而是单独的
+/// `Event::GeneralRef`。预览只要纯文本，这里把字符引用和预定义实体还原；
+/// 认不出的实体按原文保留，免得把内容吞掉。
+fn push_ref(out: &mut String, r: &quick_xml::events::BytesRef<'_>) {
+    if let Ok(Some(c)) = r.resolve_char_ref() {
+        out.push(c);
+    } else if let Some(s) = quick_xml::escape::resolve_predefined_entity(r.as_ref()) {
+        out.push_str(s);
+    } else {
+        out.push('&');
+        out.push_str(r.as_ref());
+        out.push(';');
+    }
+}
+
 use crate::render::Content;
 
 /// 目标渲染宽度（A4 竖直，96 dpi ≈ 794 px）。

@@ -64,16 +64,16 @@ fn parse_shared_strings(xml: &[u8]) -> Vec<String> {
         buf.clear();
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => match e.local_name().as_ref() {
-                b"si" => {
+                "si" => {
                     in_si = true;
                     cur.clear();
                 }
-                b"t" => in_t = true,
+                "t" => in_t = true,
                 _ => {}
             },
             Ok(Event::End(e)) => match e.local_name().as_ref() {
-                b"t" => in_t = false,
-                b"si"
+                "t" => in_t = false,
+                "si"
                     if in_si => {
                         out.push(std::mem::take(&mut cur));
                         in_si = false;
@@ -82,9 +82,12 @@ fn parse_shared_strings(xml: &[u8]) -> Vec<String> {
             },
             Ok(Event::Text(e)) => {
                 if in_t {
-                    if let Ok(t) = e.unescape() {
-                        cur.push_str(&t);
-                    }
+                    cur.push_str(&e.xml_content(quick_xml::XmlVersion::Implicit1_0));
+                }
+            }
+            Ok(Event::GeneralRef(r)) => {
+                if in_t {
+                    super::push_ref(&mut cur, &r);
                 }
             }
             Ok(Event::Eof) | Err(_) => break,
@@ -112,27 +115,27 @@ fn parse_sheet(xml: &[u8], shared: &[String]) -> Vec<(usize, Vec<(usize, String)
         buf.clear();
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => match e.local_name().as_ref() {
-                b"row" => {
-                    let r = attr(&e, b"r")
+                "row" => {
+                    let r = attr(&e, "r")
                         .and_then(|v| v.parse::<usize>().ok())
                         .unwrap_or(rows.len() + 1);
                     cur_row = Some((r, Vec::new()));
                 }
-                b"c" => {
-                    cur_col = attr(&e, b"r")
+                "c" => {
+                    cur_col = attr(&e, "r")
                         .map(|v| col_index(&v))
                         .unwrap_or(cur_col + 1);
-                    cell_type = attr(&e, b"t").unwrap_or_default();
+                    cell_type = attr(&e, "t").unwrap_or_default();
                     value.clear();
                 }
-                b"v" => in_v = true,
-                b"t" => in_t = true,
+                "v" => in_v = true,
+                "t" => in_t = true,
                 _ => {}
             },
             Ok(Event::End(e)) => match e.local_name().as_ref() {
-                b"v" => in_v = false,
-                b"t" => in_t = false,
-                b"c" => {
+                "v" => in_v = false,
+                "t" => in_t = false,
+                "c" => {
                     let text = if cell_type == "s" {
                         value
                             .trim()
@@ -151,7 +154,7 @@ fn parse_sheet(xml: &[u8], shared: &[String]) -> Vec<(usize, Vec<(usize, String)
                     }
                     cell_type.clear();
                 }
-                b"row" => {
+                "row" => {
                     if let Some(row) = cur_row.take() {
                         if !row.1.is_empty() {
                             rows.push(row);
@@ -163,9 +166,12 @@ fn parse_sheet(xml: &[u8], shared: &[String]) -> Vec<(usize, Vec<(usize, String)
             Ok(Event::Text(e)) => {
                 // 共享字符串在 <v> 里（索引），内联字符串在 <is><t> 里
                 if in_v || (in_t && (cell_type == "inlineStr" || cell_type == "str")) {
-                    if let Ok(t) = e.unescape() {
-                        value.push_str(&t);
-                    }
+                    value.push_str(&e.xml_content(quick_xml::XmlVersion::Implicit1_0));
+                }
+            }
+            Ok(Event::GeneralRef(r)) => {
+                if in_v || (in_t && (cell_type == "inlineStr" || cell_type == "str")) {
+                    super::push_ref(&mut value, &r);
                 }
             }
             Ok(Event::Eof) | Err(_) => break,
@@ -277,10 +283,10 @@ fn col_index(r: &str) -> usize {
     n.saturating_sub(1)
 }
 
-fn attr(e: &quick_xml::events::BytesStart<'_>, name: &[u8]) -> Option<String> {
+fn attr(e: &quick_xml::events::BytesStart<'_>, name: &str) -> Option<String> {
     for a in e.attributes().flatten() {
         if a.key.local_name().as_ref() == name {
-            return a.unescape_value().ok().map(|v| v.to_string());
+            return a.normalized_value(quick_xml::XmlVersion::Implicit1_0).ok().map(|v| v.to_string());
         }
     }
     None

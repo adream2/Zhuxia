@@ -119,7 +119,7 @@ fn parse_slide(xml: &[u8]) -> Vec<TextBox> {
         buf.clear();
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => match e.local_name().as_ref() {
-                b"sp" => {
+                "sp" => {
                     cur = Some(TextBox {
                         x: 0,
                         y: 0,
@@ -134,48 +134,48 @@ fn parse_slide(xml: &[u8]) -> Vec<TextBox> {
                     run_px = 0;
                     run_bold = false;
                 }
-                b"off" => {
+                "off" => {
                     off = (
-                        attr(&e, b"x").and_then(|v| v.parse().ok()).unwrap_or(0),
-                        attr(&e, b"y").and_then(|v| v.parse().ok()).unwrap_or(0),
+                        attr(&e, "x").and_then(|v| v.parse().ok()).unwrap_or(0),
+                        attr(&e, "y").and_then(|v| v.parse().ok()).unwrap_or(0),
                     );
                 }
-                b"ext" => {
+                "ext" => {
                     ext = (
-                        attr(&e, b"cx").and_then(|v| v.parse().ok()).unwrap_or(0),
-                        attr(&e, b"cy").and_then(|v| v.parse().ok()).unwrap_or(0),
+                        attr(&e, "cx").and_then(|v| v.parse().ok()).unwrap_or(0),
+                        attr(&e, "cy").and_then(|v| v.parse().ok()).unwrap_or(0),
                     );
                 }
-                b"rPr" => {
-                    if let Some(v) = attr(&e, b"sz").and_then(|v| v.parse::<i32>().ok()) {
+                "rPr" => {
+                    if let Some(v) = attr(&e, "sz").and_then(|v| v.parse::<i32>().ok()) {
                         // sz 是 1/100 磅
                         run_px = ((v as f32 / 100.0) * 96.0 / 72.0).round() as i32;
                     }
-                    if let Some(v) = attr(&e, b"b") {
+                    if let Some(v) = attr(&e, "b") {
                         run_bold = v == "1" || v == "true";
                     }
                 }
-                b"t" => in_t = true,
+                "t" => in_t = true,
                 _ => {}
             },
             Ok(Event::Empty(e)) => match e.local_name().as_ref() {
-                b"off" => {
+                "off" => {
                     off = (
-                        attr(&e, b"x").and_then(|v| v.parse().ok()).unwrap_or(0),
-                        attr(&e, b"y").and_then(|v| v.parse().ok()).unwrap_or(0),
+                        attr(&e, "x").and_then(|v| v.parse().ok()).unwrap_or(0),
+                        attr(&e, "y").and_then(|v| v.parse().ok()).unwrap_or(0),
                     );
                 }
-                b"ext" => {
+                "ext" => {
                     ext = (
-                        attr(&e, b"cx").and_then(|v| v.parse().ok()).unwrap_or(0),
-                        attr(&e, b"cy").and_then(|v| v.parse().ok()).unwrap_or(0),
+                        attr(&e, "cx").and_then(|v| v.parse().ok()).unwrap_or(0),
+                        attr(&e, "cy").and_then(|v| v.parse().ok()).unwrap_or(0),
                     );
                 }
-                b"rPr" => {
-                    if let Some(v) = attr(&e, b"sz").and_then(|v| v.parse::<i32>().ok()) {
+                "rPr" => {
+                    if let Some(v) = attr(&e, "sz").and_then(|v| v.parse::<i32>().ok()) {
                         run_px = ((v as f32 / 100.0) * 96.0 / 72.0).round() as i32;
                     }
-                    if let Some(v) = attr(&e, b"b") {
+                    if let Some(v) = attr(&e, "b") {
                         run_bold = v == "1" || v == "true";
                     }
                 }
@@ -184,9 +184,7 @@ fn parse_slide(xml: &[u8]) -> Vec<TextBox> {
             Ok(Event::Text(e)) => {
                 if in_t {
                     if let Some(b) = cur.as_mut() {
-                        if let Ok(t) = e.unescape() {
-                            b.text.push_str(&t);
-                        }
+                        b.text.push_str(&e.xml_content(quick_xml::XmlVersion::Implicit1_0));
                         if run_px > 0 {
                             b.px = run_px;
                         }
@@ -196,16 +194,23 @@ fn parse_slide(xml: &[u8]) -> Vec<TextBox> {
                     }
                 }
             }
+            Ok(Event::GeneralRef(r)) => {
+                if in_t {
+                    if let Some(b) = cur.as_mut() {
+                        super::push_ref(&mut b.text, &r);
+                    }
+                }
+            }
             Ok(Event::End(e)) => match e.local_name().as_ref() {
-                b"t" => in_t = false,
-                b"p" => {
+                "t" => in_t = false,
+                "p" => {
                     if let Some(b) = cur.as_mut() {
                         if !b.text.is_empty() {
                             b.text.push('\n');
                         }
                     }
                 }
-                b"sp" => {
+                "sp" => {
                     if let Some(mut b) = cur.take() {
                         b.x = (off.0 as f32 / EMU_PER_PX) as i32;
                         b.y = (off.1 as f32 / EMU_PER_PX) as i32;
@@ -232,10 +237,10 @@ fn parse_slide(xml: &[u8]) -> Vec<TextBox> {
     out
 }
 
-fn attr(e: &quick_xml::events::BytesStart<'_>, name: &[u8]) -> Option<String> {
+fn attr(e: &quick_xml::events::BytesStart<'_>, name: &str) -> Option<String> {
     for a in e.attributes().flatten() {
         if a.key.local_name().as_ref() == name {
-            return a.unescape_value().ok().map(|v| v.to_string());
+            return a.normalized_value(quick_xml::XmlVersion::Implicit1_0).ok().map(|v| v.to_string());
         }
     }
     None

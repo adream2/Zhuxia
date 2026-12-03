@@ -88,9 +88,9 @@ fn parse_rels(path: &Path) -> HashMap<String, String> {
         buf.clear();
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
-                if e.local_name().as_ref() == b"Relationship" {
-                    let id = attr(&e, b"Id");
-                    let target = attr(&e, b"Target");
+                if e.local_name().as_ref() == "Relationship" {
+                    let id = attr(&e, "Id");
+                    let target = attr(&e, "Target");
                     if let (Some(id), Some(t)) = (id, target) {
                         let t = t.trim_start_matches('/').to_string();
                         // 外链（http 开头）跳过
@@ -145,7 +145,7 @@ fn parse(xml: &[u8]) -> (Vec<Block>, (i32, i32)) {
             Ok(Event::Start(e)) => {
                 let name = e.local_name();
                 match name.as_ref() {
-                    b"p" => {
+                    "p" => {
                         cur = Some(Para {
                             text: String::new(),
                             px: 0,
@@ -155,17 +155,17 @@ fn parse(xml: &[u8]) -> (Vec<Block>, (i32, i32)) {
                             space_before: 0,
                         });
                     }
-                    b"r" => {
+                    "r" => {
                         run_px = 0;
                         run_bold = false;
                         run_color = 0;
                     }
-                    b"t" => in_text = true,
-                    b"rPr" => in_rpr = true,
-                    b"pPr" => in_ppr = true,
-                    b"tbl" => tbl_depth += 1,
-                    b"drawing" => in_drawing = true,
-                    b"pgSz" => page = read_page_size(&e, page),
+                    "t" => in_text = true,
+                    "rPr" => in_rpr = true,
+                    "pPr" => in_ppr = true,
+                    "tbl" => tbl_depth += 1,
+                    "drawing" => in_drawing = true,
+                    "pgSz" => page = read_page_size(&e, page),
                     _ => {}
                 }
 
@@ -175,8 +175,8 @@ fn parse(xml: &[u8]) -> (Vec<Block>, (i32, i32)) {
 
                 if in_ppr {
                     match name.as_ref() {
-                        b"jc" => {
-                            if let (Some(p), Some(v)) = (cur.as_mut(), attr(&e, b"val")) {
+                        "jc" => {
+                            if let (Some(p), Some(v)) = (cur.as_mut(), attr(&e, "val")) {
                                 p.align = match v.as_str() {
                                     "center" => Align::Center,
                                     "right" | "end" => Align::Right,
@@ -184,14 +184,14 @@ fn parse(xml: &[u8]) -> (Vec<Block>, (i32, i32)) {
                                 };
                             }
                         }
-                        b"pStyle" => {
-                            if let Some(v) = attr(&e, b"val") {
+                        "pStyle" => {
+                            if let Some(v) = attr(&e, "val") {
                                 style_name = v;
                             }
                         }
-                        b"spacing" => {
+                        "spacing" => {
                             if let Some(p) = cur.as_mut() {
-                                if let Some(v) = attr(&e, b"before").and_then(|v| v.parse::<i32>().ok()) {
+                                if let Some(v) = attr(&e, "before").and_then(|v| v.parse::<i32>().ok()) {
                                     // twips → px（1/20 磅）
                                     p.space_before = (v as f32 / 20.0 * 96.0 / 72.0) as i32;
                                 }
@@ -203,18 +203,18 @@ fn parse(xml: &[u8]) -> (Vec<Block>, (i32, i32)) {
 
                 if in_drawing {
                     match name.as_ref() {
-                        b"extent" => {
+                        "extent" => {
                             if let (Some(cx), Some(cy)) = (
-                                attr(&e, b"cx").and_then(|v| v.parse::<i64>().ok()),
-                                attr(&e, b"cy").and_then(|v| v.parse::<i64>().ok()),
+                                attr(&e, "cx").and_then(|v| v.parse::<i64>().ok()),
+                                attr(&e, "cy").and_then(|v| v.parse::<i64>().ok()),
                             ) {
                                 // EMU → px（914400 EMU = 1 英寸 = 96 px）
                                 img_w = (cx / 9525) as i32;
                                 img_h = (cy / 9525) as i32;
                             }
                         }
-                        b"blip" => {
-                            if let Some(v) = attr(&e, b"embed") {
+                        "blip" => {
+                            if let Some(v) = attr(&e, "embed") {
                                 img_rid = v;
                             }
                         }
@@ -224,24 +224,24 @@ fn parse(xml: &[u8]) -> (Vec<Block>, (i32, i32)) {
             }
             Ok(Event::Empty(e)) => {
                 let name = e.local_name();
-                if name.as_ref() == b"pgSz" {
+                if name.as_ref() == "pgSz" {
                     page = read_page_size(&e, page);
                 }
                 if in_rpr {
                     read_run_style(&e, &mut run_px, &mut run_bold, &mut run_color);
                 } else if in_drawing {
                     match name.as_ref() {
-                        b"extent" => {
+                        "extent" => {
                             if let (Some(cx), Some(cy)) = (
-                                attr(&e, b"cx").and_then(|v| v.parse::<i64>().ok()),
-                                attr(&e, b"cy").and_then(|v| v.parse::<i64>().ok()),
+                                attr(&e, "cx").and_then(|v| v.parse::<i64>().ok()),
+                                attr(&e, "cy").and_then(|v| v.parse::<i64>().ok()),
                             ) {
                                 img_w = (cx / 9525) as i32;
                                 img_h = (cy / 9525) as i32;
                             }
                         }
-                        b"blip" => {
-                            if let Some(v) = attr(&e, b"embed") {
+                        "blip" => {
+                            if let Some(v) = attr(&e, "embed") {
                                 img_rid = v;
                             }
                         }
@@ -249,18 +249,18 @@ fn parse(xml: &[u8]) -> (Vec<Block>, (i32, i32)) {
                     }
                 } else {
                     match name.as_ref() {
-                        b"br" => {
+                        "br" => {
                             if let Some(p) = cur.as_mut() {
                                 p.text.push('\n');
                             }
                         }
-                        b"tab" => {
+                        "tab" => {
                             if let Some(p) = cur.as_mut() {
                                 p.text.push('\t');
                             }
                         }
-                        b"jc" => {
-                            if let (Some(p), Some(v)) = (cur.as_mut(), attr(&e, b"val")) {
+                        "jc" => {
+                            if let (Some(p), Some(v)) = (cur.as_mut(), attr(&e, "val")) {
                                 p.align = match v.as_str() {
                                     "center" => Align::Center,
                                     "right" | "end" => Align::Right,
@@ -274,8 +274,8 @@ fn parse(xml: &[u8]) -> (Vec<Block>, (i32, i32)) {
             }
             Ok(Event::Text(e)) => {
                 if in_text {
-                    if let (Some(p), Ok(t)) = (cur.as_mut(), e.unescape()) {
-                        p.text.push_str(&t);
+                    if let Some(p) = cur.as_mut() {
+                        p.text.push_str(&e.xml_content(quick_xml::XmlVersion::Implicit1_0));
                         if run_px > p.px {
                             p.px = run_px;
                         }
@@ -288,14 +288,21 @@ fn parse(xml: &[u8]) -> (Vec<Block>, (i32, i32)) {
                     }
                 }
             }
+            Ok(Event::GeneralRef(r)) => {
+                if in_text {
+                    if let Some(p) = cur.as_mut() {
+                        super::push_ref(&mut p.text, &r);
+                    }
+                }
+            }
             Ok(Event::End(e)) => {
                 let name = e.local_name();
                 match name.as_ref() {
-                    b"t" => in_text = false,
-                    b"rPr" => in_rpr = false,
-                    b"pPr" => in_ppr = false,
-                    b"drawing" => in_drawing = false,
-                    b"p" => {
+                    "t" => in_text = false,
+                    "rPr" => in_rpr = false,
+                    "pPr" => in_ppr = false,
+                    "drawing" => in_drawing = false,
+                    "p" => {
                         if let Some(mut p) = cur.take() {
                             if p.px == 0 && style_name.to_ascii_lowercase().contains("heading") {
                                 p.px = 26;
@@ -332,13 +339,13 @@ fn parse(xml: &[u8]) -> (Vec<Block>, (i32, i32)) {
                             }
                         }
                     }
-                    b"tc" => {
+                    "tc" => {
                         if tbl_depth > 0 {
                             row_cells.push(cell_text.trim().to_string());
                             cell_text.clear();
                         }
                     }
-                    b"tr" => {
+                    "tr" => {
                         if tbl_depth > 0 && !row_cells.is_empty() {
                             out.push(Block::Para(Para {
                                 text: row_cells.join("  │  "),
@@ -351,7 +358,7 @@ fn parse(xml: &[u8]) -> (Vec<Block>, (i32, i32)) {
                             row_cells.clear();
                         }
                     }
-                    b"tbl" => {
+                    "tbl" => {
                         tbl_depth = (tbl_depth - 1).max(0);
                         if !row_cells.is_empty() {
                             out.push(Block::Para(Para {
@@ -378,8 +385,8 @@ fn parse(xml: &[u8]) -> (Vec<Block>, (i32, i32)) {
 /// `w:pgSz` 的 twips → px；A4 是 11906×16838 twips ≈ 794×1123 px。
 fn read_page_size(e: &quick_xml::events::BytesStart<'_>, fallback: (i32, i32)) -> (i32, i32) {
     let to_px = |v: i32| ((v as f32) * 96.0 / 72.0 / 20.0).round() as i32;
-    let w = attr(e, b"w").and_then(|v| v.parse::<i32>().ok()).map(to_px);
-    let h = attr(e, b"h").and_then(|v| v.parse::<i32>().ok()).map(to_px);
+    let w = attr(e, "w").and_then(|v| v.parse::<i32>().ok()).map(to_px);
+    let h = attr(e, "h").and_then(|v| v.parse::<i32>().ok()).map(to_px);
     match (w, h) {
         (Some(w), Some(h)) if w > 200 && h > 200 => (w, h),
         _ => fallback,
@@ -393,14 +400,14 @@ fn read_run_style(
     run_color: &mut u32,
 ) {
     match e.local_name().as_ref() {
-        b"b" => *run_bold = attr(e, b"val").map(|v| v != "0" && v != "false").unwrap_or(true),
-        b"sz" => {
-            if let Some(v) = attr(e, b"val").and_then(|v| v.parse::<i32>().ok()) {
+        "b" => *run_bold = attr(e, "val").map(|v| v != "0" && v != "false").unwrap_or(true),
+        "sz" => {
+            if let Some(v) = attr(e, "val").and_then(|v| v.parse::<i32>().ok()) {
                 *run_px = half_points_to_px(v);
             }
         }
-        b"color" => {
-            if let Some(v) = attr(e, b"val") {
+        "color" => {
+            if let Some(v) = attr(e, "val") {
                 *run_color = parse_hex_color(&v).unwrap_or(0);
             }
         }
@@ -569,10 +576,10 @@ fn render(blocks: Vec<Block>, images: &HashMap<String, Vec<u8>>, page_size: (i32
     })
 }
 
-fn attr(e: &quick_xml::events::BytesStart<'_>, name: &[u8]) -> Option<String> {
+fn attr(e: &quick_xml::events::BytesStart<'_>, name: &str) -> Option<String> {
     for a in e.attributes().flatten() {
         if a.key.local_name().as_ref() == name {
-            return a.unescape_value().ok().map(|v| v.to_string());
+            return a.normalized_value(quick_xml::XmlVersion::Implicit1_0).ok().map(|v| v.to_string());
         }
     }
     None
@@ -616,6 +623,17 @@ mod tests {
                 assert!(matches!(p.align, super::Align::Center));
             }
             _ => panic!("第一块应是段落"),
+        }
+    }
+
+    /// 0.42 起实体引用是独立的 GeneralRef 事件：`&amp;` 不能丢，也不能原样吐给用户。
+    #[test]
+    fn restores_entities_in_text() {
+        let xml = r#"<w:document xmlns:w="w"><w:body><w:p><w:r><w:t>a &amp; b &lt; c &#65;</w:t></w:r></w:p></w:body></w:document>"#;
+        let (blocks, _page) = parse(xml.as_bytes());
+        match &blocks[0] {
+            Block::Para(p) => assert_eq!(p.text, "a & b < c A"),
+            _ => panic!("应是段落"),
         }
     }
 
