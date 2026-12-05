@@ -29,6 +29,7 @@ pub mod stitch;
 pub mod style;
 pub mod stylepanel;
 pub mod target;
+pub mod tidy;
 pub mod uielem;
 
 use std::sync::OnceLock;

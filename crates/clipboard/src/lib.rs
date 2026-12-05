@@ -17,6 +17,7 @@ pub mod panel;
 pub mod paste;
 pub mod portable;
 pub mod rules;
+pub mod save;
 pub mod sound;
 pub mod source;
 pub mod secure;

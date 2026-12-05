@@ -13,6 +13,13 @@
 //! 1 → 0 → 1，不会累积；只有真正嵌套才会变成 2。
 //!
 //! 注意：守卫是 `!Send` 的（借的东西是线程局部的），别想着把它传给别的线程。
+//!
+//! # 两个入口，看你面对的是哪种「第二次」
+//!
+//! - [`Ref::new`]：同一个函数里连写两次访问 = 写错了，debug 构建直接断言。
+//! - [`Ref::try_new`]：Win32 消息回调里的同步重入 = 无法避免的（`ShowWindow`、
+//!   菜单、对话框都会在内部把消息派发回自己），这时内层应当拿到 `None`、
+//!   什么都不做，把状态留给外层。
 
 use std::cell::Cell;
 use std::marker::PhantomData;
@@ -43,17 +50,73 @@ impl<T> Ref<T> {
             c.set(n);
             n
         });
-        debug_assert!(
-            n == 1,
-            "{what} 被同时借用了 {n} 次：同一个函数里嵌套取状态会产生两个 &mut，是 UB"
-        );
+        if n != 1 {
+            // 先把计数退回去，再报错。
+            //
+            // 这一步不能省：`debug_assert!` 触发 panic 的时候守卫还没造出来，`Drop`
+            // 也就不会执行——计数会**永久留在 +1 的状态**。之后每一次访问都变成
+            // 嵌套、每一次都 panic、每一次再泄漏一个，界面看起来就是"整个死掉"：
+            // 窗口还在、内容还在，但点击/键盘/悬停全部没反应（每个消息都在访问
+            // 状态时炸掉，被 `guard_proc` 吞掉）。
+            //
+            // 真正该修的是嵌套本身；这里只是保证一次嵌套不会把整块状态拖下水。
+            depth.with(|c| c.set(n - 1));
+            debug_assert!(
+                false,
+                "{what} 被同时借用了 {n} 次：同一个函数里嵌套取状态会产生两个 &mut，是 UB"
+            );
+        }
         Ref { ptr, depth, what, _not_send: PhantomData }
+    }
+
+    /// 试探性借用：**已经有人在借就返回 `None`**，不构造第二个 `&mut`。
+    ///
+    /// 给 Win32 消息回调这类天然存在同步重入的地方用。`ShowWindow`、
+    /// `SetWindowText`、`InvalidateRect`+`UpdateWindow`、`TrackPopupMenu`、
+    /// 模态对话框，全都会在**调用点内部**把消息派发回来，于是同一份状态被第二次
+    /// 请求。这不是写错了，是消息循环的工作方式；这时候正确的做法是让内层这一轮
+    /// 什么都不做，把状态留给外层——外层本来就会把该画的画完、该改的改完。
+    ///
+    /// 和 [`Ref::new`] 的分工：
+    /// - 一个函数里连着写两次访问（真写错了）→ [`Ref::new`]，debug 直接炸；
+    /// - 消息回调的入口 → 这里，重入即让路。
+    ///
+    /// # Safety
+    ///
+    /// 同 [`Ref::new`]。
+    pub unsafe fn try_new(
+        ptr: *mut T,
+        depth: &'static LocalKey<Cell<u32>>,
+        what: &'static str,
+    ) -> Option<Ref<T>> {
+        // 检查与自增必须在同一个 `with` 里完成，中间不能放别的代码——虽然
+        // 回调是单线程的，但同线程里 `depth` 也可能被别的访问器动到。
+        let free = depth.with(|c| {
+            if c.get() != 0 {
+                false
+            } else {
+                c.set(1);
+                true
+            }
+        });
+        if !free {
+            return None;
+        }
+        Some(Ref { ptr, depth, what, _not_send: PhantomData })
     }
 
     /// 借用的名字（`debug_assert` 里用，也方便日志）。
     pub fn what(&self) -> &'static str {
         self.what
     }
+}
+
+/// 这份状态现在是否正被某个守卫握着。
+///
+/// 只读计数，不碰指针，所以在外层持有 `&mut` 的时候调用它完全安全——用来判断
+/// 「我拿不到状态，是因为根本不存在，还是因为外层正在用」。
+pub fn is_borrowed(depth: &'static LocalKey<Cell<u32>>) -> bool {
+    depth.with(|c| c.get() != 0)
 }
 
 impl<T> Deref for Ref<T> {
@@ -120,5 +183,24 @@ mod tests {
         let mut v = 0i32;
         let _outer = unsafe { Ref::new(&mut v as *mut i32, &D, "测试值") };
         let _inner = unsafe { Ref::new(&mut v as *mut i32, &D, "测试值") };
+    }
+
+    // `try_new` 是给消息回调用的：重入的时候内层让路，不许炸。
+    #[test]
+    fn try_new_gives_way_instead_of_panicking() {
+        let mut v = 1i32;
+        let outer = unsafe { Ref::try_new(&mut v as *mut i32, &D, "测试值") };
+        assert!(outer.is_some(), "第一个借用应该拿得到");
+        assert!(is_borrowed(&D));
+
+        let inner = unsafe { Ref::try_new(&mut v as *mut i32, &D, "测试值") };
+        assert!(inner.is_none(), "重入的时候内层必须拿到 None");
+        assert_eq!(depth(), 1, "被拒的那次不该把计数改坏");
+
+        drop(outer);
+        assert!(!is_borrowed(&D));
+        assert_eq!(depth(), 0);
+        // 外层放掉之后又能借了。
+        assert!(unsafe { Ref::try_new(&mut v as *mut i32, &D, "测试值") }.is_some());
     }
 }

@@ -66,8 +66,10 @@ const TAB_LABELS: [(&str, Tab); 7] = [
 
 thread_local! {
     static PANEL: RefCell<*mut Panel> = const { RefCell::new(std::ptr::null_mut()) };
-    /// 借用计数：同时持有两个 `&mut Panel` 是 UB，debug 下由 `borrow::Ref` 断言拦住。
+    /// 借用计数：同时持有两个 `&mut Panel` 是 UB，由 `borrow::Ref` 的两种构造把关。
     static BORROW: Cell<u32> = const { Cell::new(0) };
+    /// 有一帧 `WM_PAINT` 因为状态被外层握着而没画成，等守卫放开后再补一次重绘。
+    static PAINT_PENDING: Cell<bool> = const { Cell::new(false) };
 }
 
 // 跨线程只靠 HWND 通信：采集线程/热键线程不能碰 UI 线程的 thread_local。
@@ -259,9 +261,14 @@ impl Panel {
         self.draw_to(hdc);
         unsafe {
             ReleaseDC(self.hwnd, hdc);
-            // 搜索框是子窗口，父窗口整块 BitBlt 会把它盖住：画完立刻让它自己重绘。
+            // 搜索框是子窗口，父窗口整块 BitBlt 会把它盖住：画完得让它自己补一遍。
+            //
+            // 但**只标脏，不要 `UpdateWindow`**：那次同步重绘会把 `WM_CTLCOLOREDIT`
+            // 发回本窗口，于是又进一次 `panel_of()`——此时调用方的守卫还活着，
+            // 就是两个 `&mut Panel`（debug 下 panic，release 下 UB）。同样的坑
+            // `capture::ocr` 那边已经踩过（见它的 `draw()` 注释）。
+            // 绘制时机交给消息循环，下一轮就会补上。
             let _ = InvalidateRect(self.edit, None, true);
-            let _ = UpdateWindow(self.edit);
         }
     }
 
@@ -1117,7 +1124,7 @@ impl Panel {
         // 干脆不显示（模态循环却已经在跑，看起来就是点了没反应）。宁可不要 owner。
         let owner = if is_visible() { self.hwnd } else { HWND::default() };
         let Some(path) = crate::portable::pick_save(
-            "导出剪贴板历史", BACKUP_FILTER, "zhuxia-clipboard.zxcb", owner) else { return };
+            "导出剪贴板历史", BACKUP_FILTER, "zhuxia-clipboard.zxcb", None, owner) else { return };
 
         self.toast("正在导出…");
         // 打包要解密所有附件、还要算 PBKDF2，别卡在 UI 线程上。
@@ -1341,6 +1348,13 @@ impl Panel {
                 self.edit_note();
                 true
             }
+            0x53 if ctrl => {
+                // Ctrl+S：图片另存为。非图片时给一句提示，别静默吞掉按键。
+                if let Some(e) = self.selected() {
+                    self.save_image_as(&e);
+                }
+                true
+            }
             0x45 if ctrl => {
                 self.edit_external();
                 true
@@ -1390,28 +1404,7 @@ impl Panel {
         use zx_ui::menu::{self, Item};
         self.sel = idx;
         let Some(e) = self.selected() else { return };
-        let pin_label = if e.pinned { "取消收藏" } else { "收藏并置顶" };
-        let secret_label = if e.secret { "移出密钥" } else { "收进密钥…" };
-        let mut items = vec![
-            Item::new(1, "粘贴"),
-            Item::new(2, "纯文本粘贴"),
-            Item::new(3, "复制到剪贴板"),
-            Item::sep(),
-            Item::new(4, pin_label),
-            Item::new(14, secret_label),
-            Item::new(15, "编辑密钥标题与描述…").enabled(e.secret),
-            Item::new(5, "标签…"),
-            Item::new(6, "备注…"),
-            Item::sep(),
-            Item::new(7, "打开"),
-            Item::new(8, "在资源管理器中显示").enabled(e.is_external()),
-            Item::new(9, "用外部编辑器编辑…").enabled(e.kind.is_text()),
-            Item::new(10, "设置这条的快捷键…"),
-            Item::new(12, "复制为密码（不记录）").enabled(e.kind.is_text()),
-            Item::new(13, if e.tags.is_empty() { "按标签筛选（无标签）" } else { "按第一个标签筛选" }).enabled(!e.tags.is_empty()),
-            Item::sep(),
-            Item::new(11, "删除"),
-        ];
+        let mut items = entry_menu_items(&e);
         // 右键点到的这一条本身在多选里，才给「依次粘贴」——否则用户以为只粘这一条。
         let selected_multi = self.multi.contains(&e.id);
         if selected_multi && self.multi.len() > 1 {
@@ -1443,6 +1436,7 @@ impl Panel {
             5 => self.edit_tags(),
             6 => self.edit_note(),
             7 => self.open_entry(&e),
+            17 => self.save_image_as(&e),
             8 => {
                 let first = e.file_paths().into_iter().next().unwrap_or_else(|| e.content.clone());
                 crate::source::reveal(&first);
@@ -1511,6 +1505,45 @@ impl Panel {
         let path = dir.join(format!("{}.txt", e.id));
         if std::fs::write(&path, &e.content).is_ok() {
             win_clip::shell_open(&path.to_string_lossy());
+        }
+    }
+
+    /// 图片另存为文件。
+    ///
+    /// 附件在盘上是 DPAPI 密文，`fs::copy` 复制出来打不开，必须先解出明文再写
+    /// （细节见 `crate::save`）。默认落在截图目录，和"截图存哪"养成一个习惯。
+    fn save_image_as(&mut self, e: &Entry) {
+        if e.kind != Kind::Image {
+            self.toast("只有图片能另存为文件");
+            return;
+        }
+        // 文件框关掉之后面板可能已经收起；这时还挂在隐藏 owner 上，模态循环已经在
+        // 跑但对话框根本不显示，看起来就是"点了没反应"。
+        let owner = if is_visible() { self.hwnd } else { HWND::default() };
+        let dir = zx_core::cfg::cfg().capture().save_dir;
+        let ext = crate::save::declared_ext(e);
+        let Some(path) = crate::portable::pick_save(
+            "保存图片",
+            &crate::save::filter(&ext),
+            &crate::save::default_name(e),
+            Some(&dir),
+            owner,
+        ) else {
+            return;
+        };
+        match crate::save::save_as(e, &path) {
+            Ok(saved) => {
+                zx_core::log::info(format!("剪贴板图片另存 #{} → {}", e.id, saved.display()));
+                let name = saved
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                self.toast(&format!("已保存 {name}"));
+            }
+            Err(msg) => {
+                zx_core::log::warn(format!("剪贴板图片另存失败 #{}：{msg}", e.id));
+                self.toast(&format!("保存失败：{msg}"));
+            }
         }
     }
 
@@ -1641,6 +1674,41 @@ impl Panel {
         }
         (pt.x as f32, pt.y, self.dip(CARD_W), self.row_h())
     }
+}
+
+/// 右键菜单的**条目表**（不含多选时临时插入的那一条）。
+///
+/// 单独拎出来是为了能测：菜单本身是 `TrackPopupMenu`，模态、没法自动化，
+/// 但"图片有『另存为』、文本没有"这种判断逻辑必须钉住——写错就是点了没反应。
+fn entry_menu_items(e: &Entry) -> Vec<zx_ui::menu::Item> {
+    use zx_ui::menu::Item;
+    let pin_label = if e.pinned { "取消收藏" } else { "收藏并置顶" };
+    let secret_label = if e.secret { "移出密钥" } else { "收进密钥…" };
+    vec![
+        Item::new(1, "粘贴"),
+        Item::new(2, "纯文本粘贴"),
+        Item::new(3, "复制到剪贴板"),
+        Item::sep(),
+        Item::new(4, pin_label),
+        Item::new(14, secret_label),
+        Item::new(15, "编辑密钥标题与描述…").enabled(e.secret),
+        Item::new(5, "标签…"),
+        Item::new(6, "备注…"),
+        Item::sep(),
+        Item::new(7, "打开"),
+        Item::new(17, "图片另存为…").enabled(e.kind == Kind::Image),
+        // 密文附件在资源管理器里看到的是一坨哈希名，没有意义——只有用户自己的
+        // 原图（外部路径）才谈得上"到文件夹里去找"。
+        Item::new(8, "在资源管理器中显示")
+            .enabled(e.is_external() && !store::Store::attachment_is_protected(&e.content)),
+        Item::new(9, "用外部编辑器编辑…").enabled(e.kind.is_text()),
+        Item::new(10, "设置这条的快捷键…"),
+        Item::new(12, "复制为密码（不记录）").enabled(e.kind.is_text()),
+        Item::new(13, if e.tags.is_empty() { "按标签筛选（无标签）" } else { "按第一个标签筛选" })
+            .enabled(!e.tags.is_empty()),
+        Item::sep(),
+        Item::new(11, "删除"),
+    ]
 }
 
 /// `fg` 按 `alpha` 叠在 `bg` 上，返回不透明 ARGB。
@@ -1852,9 +1920,18 @@ fn show_now(focus_search: bool) {
                 Some(a) => position_near_caret(a, panel.w, panel.h),
                 None => position_at_cursor(panel.w, panel.h),
             };
+            // 先记时间，再显示窗口。
+            //
+            // 顺序不能反：`SetWindowPos(SWP_SHOWWINDOW)` 在内部就会派发 WM_ACTIVATE
+            // （激活→被抢走→再激活，一串）。其中 `active=false` 那条要读 `shown_at`
+            // 判断"是不是刚唤起、别急着自动收起"——如果 `shown_at` 还是上次留下的 0，
+            // 判出来就是"早已超时"，于是面板**刚显示就把自己隐藏掉**。
+            // 现象极具迷惑性：前台是面板、`IsWindowVisible` 却是 false（Windows 不会
+            // 因为前台窗口被隐藏就还给别人），点击全落到桌面上，看起来就像"唤出后
+            // 点不动"。只在从别的程序里按 Win+V（我们本来不是前台）时复现。
+            panel.shown_at = crate::model::now_ms();
             let _ = SetWindowPos(panel.hwnd, HWND_TOPMOST, px, py, panel.w, panel.h, SWP_SHOWWINDOW);
             let _ = ShowWindow(panel.hwnd, SW_SHOW);
-            panel.shown_at = crate::model::now_ms();
             // 搜索内容为空时补回占位提示（用户可能清空过）。
             if panel.text.trim().is_empty() && !panel.placeholder {
                 panel.set_placeholder(true);
@@ -1992,11 +2069,15 @@ fn create_panel(focus_search: bool) {
             Some(a) => position_near_caret(a, w, h),
             None => position_at_cursor(w, h),
         };
-        let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_SHOWWINDOW);
-        focus_panel(hwnd, edit);
+        // 和 `show_now` 一样的顺序问题：`SetWindowPos(SWP_SHOWWINDOW)` 内部会派发
+        // WM_ACTIVATE（激活→被抢走→再激活）。`shown_at` 如果还是初始化时的 0，
+        // 中间那条 `active=false` 会判出"早已超时"，**面板刚建出来就被自己藏掉**，
+        // 于是前台是它、`IsWindowVisible` 却是 false，点击全落到桌面上。
         (*ptr).shown_at = crate::model::now_ms();
         (*ptr).target = current_target();
         TARGET_HWND.store((*ptr).target.0 as isize, std::sync::atomic::Ordering::SeqCst);
+        let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_SHOWWINDOW);
+        focus_panel(hwnd, edit);
         (*ptr).set_placeholder(true);
         (*ptr).reload();
         if focus_search {
@@ -2372,18 +2453,25 @@ fn sync_search() {
 /// 取当前面板状态。
 ///
 /// 返回的是借用守卫（`Deref` 到 `Panel`），不是 `&'static mut`——**同一个函数里
-/// 嵌套取两次是 UB**，以前只能靠约定，现在 debug 构建会直接断言。需要面板自己的
-/// 时候用 `self`，别绕回来再取一次。
+/// 嵌套取两次是 UB**。需要面板自己的时候直接用 `self`，别绕回来再取一次。
+///
+/// 用 [`zx_core::borrow::Ref::try_new`] 而不是 `Ref::new`：这是消息回调的入口，
+/// 同步重入是**常态**而不是 bug。`ShowWindow`、`SetWindowText`、`UpdateWindow`、
+/// `TrackPopupMenu`、模态对话框，全都会在调用点内部把消息派发回本窗口，于是
+/// `panel_of` 被第二次调用——拿一个 `None` 让它绕过去，比炸掉整个面板好。
+///
+/// 曾经这里是断言版：一开始只是"点击没反应"（panic 被 `guard_proc` 吞掉），
+/// 后来发现 `debug_assert!` 触发时守卫还没构造、`Drop` 不执行，计数会永久留在
+/// +1，之后**每个消息**都在访问状态时炸掉 → 面板彻底假死：窗口在、内容在，
+/// 但点击、键盘、悬停全部失效。断言在这里是错的工具。
 ///
 /// **覆盖范围**：只覆盖经过本函数取状态的路径。`show_now` / `hide_now` 直接走
-/// `PANEL` 的裸指针（它们要处理"还没建出面版"的情况），不在计数之内——所以在
-/// 一个已经持有守卫的方法里调用 `show()`，守卫看不见。这类调用目前只有
-/// `Panel::paste` 一处，已经改成直接用 `self`，后续也别再加。
+/// `PANEL` 的裸指针（它们要处理"还没建出面版"的情况），不在计数之内。
 fn panel_of(hwnd: HWND) -> Option<zx_core::borrow::Ref<Panel>> {
     PANEL.with(|p| {
         let ptr = *p.borrow();
         if !ptr.is_null() && unsafe { (*ptr).hwnd } == hwnd {
-            Some(unsafe { zx_core::borrow::Ref::new(ptr, &BORROW, "剪贴板面板") })
+            unsafe { zx_core::borrow::Ref::try_new(ptr, &BORROW, "剪贴板面板") }
         } else {
             None
         }
@@ -2395,21 +2483,52 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM)
     zx_ui::guard_proc!(DefWindowProcW(hwnd, msg, w, l), { panel_proc_inner(hwnd, msg, w, l) })
 }
 
+/// 面板的消息入口。分两层是为了**收尾**：`panel_msg` 里每个分支的守卫都只活在
+/// 该分支的块内，等它返回时借用计数一定回到 0，这时候才敢处理那些"因为重入被
+/// 跳过"的补做动作（目前只有补一帧重绘）。
 unsafe fn panel_proc_inner(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    let r = panel_msg(hwnd, msg, w, l);
+    // 守卫确已放开（不是"还在某层手里"）才补：否则又会触发一次同步重绘，
+    // 而那次重绘照样拿不到状态，白转一圈。
+    if PAINT_PENDING.with(|f| f.get()) && !zx_core::borrow::is_borrowed(&BORROW) {
+        PAINT_PENDING.with(|f| f.set(false));
+        let _ = InvalidateRect(hwnd, None, false);
+    }
+    r
+}
+
+unsafe fn panel_msg(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
 
     match msg {
         WM_PAINT => {
             // 必须 BeginPaint/EndPaint：不校验更新区域会无限重绘。
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);
-            if let Some(mut p) = panel_of(hwnd) {
-                p.draw_to(hdc);
-            }
+            let drawn = match panel_of(hwnd) {
+                Some(mut p) => {
+                    p.draw_to(hdc);
+                    true
+                }
+                None => false,
+            };
             let _ = EndPaint(hwnd, &ps);
-            // 子窗口在父窗口 WM_PAINT 期间会被父的更新区域裁掉，所以放到 EndPaint 之后重绘。
-            if let Some(p) = panel_of(hwnd) {
-                let _ = InvalidateRect(p.edit, None, true);
-                let _ = UpdateWindow(p.edit);
+            // 拿到 `None` 又确实是"外层正握着状态"（不是"面板还没建"），说明这一帧
+            // 没画成。`EndPaint` 已经把更新区域校验掉了，不补一刀的话窗口会停在半张
+            // 旧画面上。但**不能在这里立刻 `InvalidateRect`**：模态对话框、右键菜单
+            // 会长时间握着守卫，立刻标脏就变成"标脏→重绘→跳过→再标脏"的 100% CPU 自旋。
+            // 挂个标记，等 `panel_msg` 收尾时确认守卫已放开再补。
+            if !drawn && zx_core::borrow::is_borrowed(&BORROW) {
+                PAINT_PENDING.with(|f| f.set(true));
+            }
+            // 子窗口在父窗口 WM_PAINT 期间会被父的更新区域裁掉，所以放到 EndPaint 之后标脏。
+            //
+            // 坑：以前这里是 `InvalidateRect + UpdateWindow(edit)`，而 `UpdateWindow` 是
+            // **同步**的——EDIT 画的时候把 `WM_CTLCOLOREDIT` 发回本窗口，于是又一个
+            // `panel_proc` 进来取 `panel_of()`，和这里握着的守卫撞成两个 `&mut Panel`。
+            // 只标脏，别在这里同步刷子控件。
+            let edit = panel_of(hwnd).map(|p| p.edit).unwrap_or_default();
+            if !edit.is_invalid() {
+                let _ = InvalidateRect(edit, None, true);
             }
             return LRESULT(0);
         }
@@ -2600,7 +2719,15 @@ unsafe fn panel_proc_inner(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESUL
         WM_ACTIVATE => {
             let active = (w.0 & 0xFFFF) != 0;
             if let Some(mut p) = panel_of(hwnd) {
-                if !active && !p.pinned && !p.in_dialog && crate::model::now_ms() - p.shown_at > 250 {
+                // `shown_at != 0`：还没正式显示过（或是上次留下的 0）就别自动收。
+                // 显示窗口的过程中会进来一串 WM_ACTIVATE，不挡的话会把刚出来的
+                // 面板立刻收掉（见 `show_now` / `create_panel` 里的注释）。
+                if !active
+                    && !p.pinned
+                    && !p.in_dialog
+                    && p.shown_at != 0
+                    && crate::model::now_ms() - p.shown_at > 250
+                {
                     let _ = ShowWindow(hwnd, SW_HIDE);
                     p.hide_card();
                 }
@@ -3161,5 +3288,51 @@ fn subclass_form_edit(edit: HWND) {
         if FORM_EDIT_OLD.load(std::sync::atomic::Ordering::SeqCst) == 0 {
             FORM_EDIT_OLD.store(old, std::sync::atomic::Ordering::SeqCst);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn find(items: &[zx_ui::menu::Item], id: u32) -> &zx_ui::menu::Item {
+        items
+            .iter()
+            .find(|i| !i.separator && i.id == id)
+            .unwrap_or_else(|| panic!("菜单里没有 id={id}"))
+    }
+
+    fn entry(kind: Kind, content: &str) -> Entry {
+        Entry { kind, content: content.into(), ..Default::default() }
+    }
+
+    #[test]
+    fn save_as_is_enabled_only_for_images() {
+        let img = entry(Kind::Image, "C:/nope/a.png");
+        let items = entry_menu_items(&img);
+        let save = find(&items, 17);
+        assert_eq!(save.label, "图片另存为…");
+        assert!(save.enabled);
+
+        // 非图片也要留这一条（位置固定，不要在菜单里"跳来跳去"），只是置灰。
+        let txt = entry(Kind::Text, "hello");
+        assert!(!find(&entry_menu_items(&txt), 17).enabled);
+        let file = entry(Kind::File, "C:/nope/a.pdf");
+        assert!(!find(&entry_menu_items(&file), 17).enabled);
+    }
+
+    #[test]
+    fn reveal_needs_a_real_outer_path() {
+        let img = entry(Kind::Image, "C:/nope/a.png");
+        // 用户自己的图（外部路径）→ 可点
+        assert!(find(&entry_menu_items(&img), 8).enabled);
+
+        // 文本没有"文件"可言
+        let txt = entry(Kind::Text, "hi");
+        assert!(!find(&entry_menu_items(&txt), 8).enabled);
+
+        // 内联 data: 图没有路径
+        let inline = entry(Kind::Image, "data:image/png;base64,AA");
+        assert!(!find(&entry_menu_items(&inline), 8).enabled);
     }
 }

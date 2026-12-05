@@ -4,7 +4,14 @@
 //! cargo run -p clipboard --example clip_probe -- capture 20   # 监听 20 秒并打印记录
 //! cargo run -p clipboard --example clip_probe -- shot out.png # 截一张主屏（验证界面）
 //! cargo run -p clipboard --example clip_probe -- panel 30     # 直接打开面板并跑 30 秒消息循环
+//! cargo run -p clipboard --example clip_probe -- winv         # 注入 Win+V 看面板是否出来
+//! cargo run -p clipboard --example clip_probe -- winvclick    # Win+V 后真点一行（只看有没有 panic）
+//! cargo run -p clipboard --example clip_probe -- winvpaste    # 端到端：点一行，读回目标输入框的内容
 //! ```
+//!
+//! `winvpaste` 是唯一能证伪"点了没反应"的那条：它另起一个 `editwin` 进程当目标，
+//! 造一条带标记的历史，注入 Win+V、真点第一行，最后把目标 EDIT 的内容读回来比对。
+//! 只验"面板关了"是不够的——`paste_entry` 里前面几步都成功、光按键没送到，看起来一样。
 
 unsafe extern "system" fn caret_target_proc(
     h: windows::Win32::Foundation::HWND,
@@ -12,7 +19,55 @@ unsafe extern "system" fn caret_target_proc(
     w: windows::Win32::Foundation::WPARAM,
     l: windows::Win32::Foundation::LPARAM,
 ) -> windows::Win32::Foundation::LRESULT {
-    windows::Win32::UI::WindowsAndMessaging::DefWindowProcW(h, m, w, l)
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    let r = DefWindowProcW(h, m, w, l);
+    // 真实程序（记事本、各种编辑器）在重新激活时会把焦点还给上次编辑的控件；
+    // 裸窗口不会，于是面板把前台还回来之后 Ctrl+V 落在 frame 上、什么都粘不进去。
+    // 探针必须补上这一步，否则测的是探针的简陋而不是被测代码。
+    if m == WM_ACTIVATE && (w.0 & 0xFFFF) != 0 {
+        let edit = find_edit_child(h, 0);
+        if !edit.is_invalid() {
+            let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(edit);
+        }
+    }
+    r
+}
+
+/// 在窗口树里找第一个 `Edit` 子控件（跨进程用，只查类名不读文字）。
+unsafe fn find_edit_child(
+    parent: windows::Win32::Foundation::HWND,
+    depth: usize,
+) -> windows::Win32::Foundation::HWND {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    if depth > 4 || parent.is_invalid() {
+        return HWND::default();
+    }
+    let mut child = GetWindow(parent, GW_CHILD).unwrap_or_default();
+    while !child.is_invalid() {
+        let mut c = [0u16; 64];
+        let n = GetClassNameW(child, &mut c);
+        if String::from_utf16_lossy(&c[..n as usize]) == "Edit" {
+            return child;
+        }
+        let r = find_edit_child(child, depth + 1);
+        if !r.is_invalid() {
+            return r;
+        }
+        child = GetWindow(child, GW_HWNDNEXT).unwrap_or_default();
+    }
+    HWND::default()
+}
+
+/// 窗口类名（排查"最后前台是谁"用）。
+unsafe fn class_of(h: windows::Win32::Foundation::HWND) -> String {
+    use windows::Win32::UI::WindowsAndMessaging::GetClassNameW;
+    if h.is_invalid() {
+        return "<无效>".into();
+    }
+    let mut b = [0u16; 128];
+    let n = GetClassNameW(h, &mut b);
+    String::from_utf16_lossy(&b[..n.max(0) as usize])
 }
 
 fn main() {
@@ -50,6 +105,318 @@ fn main() {
             send(VK_LWIN.0, true);
             println!("sent win+v");
             std::thread::sleep(std::time::Duration::from_millis(800));
+        }
+        // 端到端验证「点条目有反应」：造一条带标记的历史 → Win+V 唤出 → 真点第一行
+        // → 把目标输入框的内容读回来。粘贴链路上任何一环断了，读回来就是空串。
+        "winvpaste" => {
+            use windows::Win32::Foundation::{LPARAM, WPARAM};
+            use windows::Win32::UI::Input::KeyboardAndMouse::*;
+            use windows::Win32::UI::WindowsAndMessaging::*;
+
+            let marker = format!("ZXPASTE-{}", clipboard::model::now_ms());
+            // 造历史：排序字段全填 now，保证它排在「最新」第一位。
+            let seeded = {
+                let now = clipboard::model::now_ms();
+                let mut s = clipboard::store::store().lock().unwrap_or_else(|p| p.into_inner());
+                s.add(clipboard::model::Entry {
+                    kind: clipboard::model::Kind::Text,
+                    content: marker.clone(),
+                    preview: marker.clone(),
+                    created_at: now,
+                    last_used_at: now,
+                    sort_at: now,
+                    ..Default::default()
+                })
+            };
+            println!("已造历史 id={seeded:?} marker={marker}");
+
+            // 目标窗口放**另一个进程**：面板和它同线程时，`SetForegroundWindow` 只激活
+            // 顶层窗、不会把焦点还给子控件，那样测出来的"粘不进去"是探针自己的问题。
+            // 真实场景里目标一定是别的进程。
+            let mut target_proc = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("editwin")
+                .spawn()
+                .expect("起不了目标进程");
+            std::thread::sleep(std::time::Duration::from_millis(1200));
+
+            let (frame, edit) = unsafe {
+                let cls: Vec<u16> = "ZXCaretTarget\0".encode_utf16().collect();
+                let f = FindWindowW(windows::core::PCWSTR(cls.as_ptr()), windows::core::PCWSTR::null())
+                    .unwrap_or_default();
+                if f.is_invalid() {
+                    println!("目标进程没起来");
+                    let _ = target_proc.kill();
+                    return;
+                }
+                (f, find_edit_child(f, 0))
+            };
+            if edit.is_invalid() {
+                println!("目标输入框没找到");
+                let _ = target_proc.kill();
+                return;
+            }
+            println!("目标进程就绪 frame={:?} edit={:?}", frame.0, edit.0);
+
+            // `auto` 对普通 EDIT 会选 Shift+Insert，而探针这个裸 EDIT 只认 Ctrl+V。
+            // 不想为了探针的简陋去改被测代码，就把粘贴方式钉成 ctrl_v。
+            zx_core::cfg::update_cfg(|s| {
+                s.clipboard.get_or_insert_with(Default::default).paste_method = Some("ctrl_v".into());
+            });
+
+            // 真点一下目标输入框，并清空原有文字：模拟用户「光标在一个输入框里，按 Win+V」。
+            unsafe {
+                let mut r = windows::Win32::Foundation::RECT::default();
+                let _ = GetWindowRect(edit, &mut r);
+                let _ = SetCursorPos((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+                for f in [MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP] {
+                    let input = INPUT {
+                        r#type: INPUT_MOUSE,
+                        Anonymous: INPUT_0 {
+                            mi: MOUSEINPUT { dx: 0, dy: 0, mouseData: 0, dwFlags: f, time: 0, dwExtraInfo: 0 },
+                        },
+                    };
+                    SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+                    std::thread::sleep(std::time::Duration::from_millis(60));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                let key = |vk: u16, up: bool| {
+                    let input = INPUT {
+                        r#type: INPUT_KEYBOARD,
+                        Anonymous: INPUT_0 {
+                            ki: KEYBDINPUT {
+                                wVk: VIRTUAL_KEY(vk),
+                                wScan: 0,
+                                dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) },
+                                time: 0,
+                                dwExtraInfo: 0,
+                            },
+                        },
+                    };
+                    SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+                };
+                key(VK_CONTROL.0, false);
+                key(b'A' as u16, false);
+                key(b'A' as u16, true);
+                key(VK_CONTROL.0, true);
+                std::thread::sleep(std::time::Duration::from_millis(60));
+                key(VK_DELETE.0, false);
+                key(VK_DELETE.0, true);
+                std::thread::sleep(std::time::Duration::from_millis(120));
+                println!("前台={:?}（目标={:?}）", GetForegroundWindow().0, frame.0);
+            }
+
+            clipboard::panel::init();
+            clipboard::winv::set_enabled(true);
+            std::thread::sleep(std::time::Duration::from_millis(400));
+
+            let send = |vk: u16, up: bool| {
+                let input = INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: VIRTUAL_KEY(vk),
+                            wScan: 0,
+                            dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) },
+                            time: 0,
+                            dwExtraInfo: 0,
+                        },
+                    },
+                };
+                unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) };
+            };
+            send(VK_LWIN.0, false);
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            send(b'V' as u16, false);
+            send(b'V' as u16, true);
+            send(VK_LWIN.0, true);
+
+            // 后台线程：1.2s 后真点第一行（BODY_Y 118 + ROW_H 54 / 2 = 145 DIP）。
+            std::thread::spawn(move || {
+                use windows::Win32::Foundation::POINT as P;
+                use windows::Win32::Graphics::Gdi::ClientToScreen;
+                use windows::Win32::UI::Input::KeyboardAndMouse::*;
+                use windows::Win32::UI::WindowsAndMessaging::*;
+                // 先盯 1.2 秒：面板到底什么时候可见、前台是谁、点击点上压着什么。
+                let mut h = windows::Win32::Foundation::HWND::default();
+                for i in 0..8 {
+                    std::thread::sleep(std::time::Duration::from_millis(150));
+                    h = unsafe { FindWindowW(windows::core::w!("ZhuxiaClipboardPanel"), None) }
+                        .unwrap_or_default();
+                    if h.is_invalid() {
+                        println!("[{i}] 面板不存在");
+                        continue;
+                    }
+                    let vis = unsafe { IsWindowVisible(h).as_bool() };
+                    let fg = unsafe { GetForegroundWindow() };
+                    let mut probe_pt = P { x: 250, y: 145 };
+                    unsafe { let _ = ClientToScreen(h, &mut probe_pt); }
+                    let under = unsafe { WindowFromPoint(probe_pt) };
+                    println!(
+                        "[{i}] visible={vis} fg={:?}({:?}) 点上={:?}",
+                        fg.0,
+                        unsafe { class_of(fg) },
+                        unsafe { class_of(under) }
+                    );
+                }
+                let h = h;
+                if h.is_invalid() {
+                    println!("点之前面板就不在");
+                    return;
+                }
+                let mut pt = P { x: 250, y: 145 };
+                unsafe { let _ = ClientToScreen(h, &mut pt); }
+                let mut r = windows::Win32::Foundation::RECT::default();
+                unsafe { let _ = GetWindowRect(h, &mut r); }
+                let under = unsafe { WindowFromPoint(pt) };
+                println!(
+                    "面板 rect {},{} {}x{}；点击点 {},{} 上是 {:?}",
+                    r.left, r.top, r.right - r.left, r.bottom - r.top,
+                    pt.x, pt.y, unsafe { class_of(under) }
+                );
+                unsafe { let _ = SetCursorPos(pt.x, pt.y); }
+                std::thread::sleep(std::time::Duration::from_millis(120));
+                for f in [MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP] {
+                    let input = INPUT {
+                        r#type: INPUT_MOUSE,
+                        Anonymous: INPUT_0 {
+                            mi: MOUSEINPUT { dx: 0, dy: 0, mouseData: 0, dwFlags: f, time: 0, dwExtraInfo: 0 },
+                        },
+                    };
+                    unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) };
+                    std::thread::sleep(std::time::Duration::from_millis(60));
+                }
+                println!("已点击第一行 {},{}", pt.x, pt.y);
+            });
+
+            unsafe {
+                let end = std::time::Instant::now() + std::time::Duration::from_millis(4000);
+                let mut msg = MSG::default();
+                while std::time::Instant::now() < end {
+                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                        let _ = TranslateMessage(&msg);
+                        let _ = DispatchMessageW(&msg);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+
+            let got = unsafe {
+                // 跨进程读 EDIT 只能用 WM_GETTEXT（`GetWindowTextW` 对别的进程的
+                // 子控件一律返回空串）。
+                let mut buf = [0u16; 512];
+                let r = SendMessageW(edit, 0x000D /* WM_GETTEXT */, WPARAM(buf.len()), LPARAM(buf.as_mut_ptr() as isize));
+                let n = (r.0 as usize).min(buf.len());
+                String::from_utf16_lossy(&buf[..n]).trim().to_string()
+            };
+            let panel_up = unsafe {
+                let h = FindWindowW(windows::core::w!("ZhuxiaClipboardPanel"), None).unwrap_or_default();
+                !h.is_invalid() && IsWindowVisible(h).as_bool()
+            };
+            // 系统剪贴板里有没有那条内容：有 = `paste_entry` 走完了，缺的只是敲键；
+            // 没有 = 点下去根本没进粘贴流程。
+            let on_clip = clipboard::win_clip::read_text().unwrap_or_default();
+            let fg = unsafe { GetForegroundWindow() };
+            println!("目标输入框 = {got:?}");
+            println!("面板还开着 = {panel_up}");
+            println!("系统剪贴板 = {:?}", on_clip.trim());
+            println!("当前前台 = {:?}（目标={:?}）", fg.0, frame.0);
+            println!("当前前台类名 = {:?} 标题={:?}", unsafe { class_of(fg) }, unsafe {
+                let mut b = [0u16; 64];
+                let n = GetWindowTextW(fg, &mut b);
+                String::from_utf16_lossy(&b[..n as usize])
+            });
+            // 分工定位：写剪贴板这一步本身通不通？
+            if let Some(id) = seeded {
+                let e = clipboard::store::store()
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(id);
+                match e {
+                    Some(e) => println!("write_entry 自检 = {}", clipboard::paste::write_entry(&e, false)),
+                    None => println!("write_entry 自检 = 记录不在库里"),
+                }
+                let n = clipboard::store::store().lock().unwrap_or_else(|p| p.into_inner()).len();
+                println!("库内条数 = {n}，点的那条 id={id}");
+                let direct = clipboard::paste::paste_entry(id, false, false, None);
+                println!("直接调用 paste_entry = {direct}");
+                println!("直接调用后剪贴板 = {:?}", clipboard::win_clip::read_text().unwrap_or_default());
+            }
+            println!("{}", if got.contains(&marker) { "PASS：点条目粘出来了" } else { "FAIL：没有粘出来" });
+            // 收拾现场：关掉目标进程，把探针造的那条删掉，别留在探针自己的历史里。
+            let _ = target_proc.kill();
+            if let Some(id) = seeded {
+                let mut s = clipboard::store::store().lock().unwrap_or_else(|p| p.into_inner());
+                s.delete(id);
+            }
+        }
+        // Win+V 唤出 → 在同一进程里点一下第二条：验证"唤出后还能操作"。
+        // 一条龙做完，避免两个进程之间面板位置/时序对不上。
+        "winvclick" => {
+            use windows::Win32::Foundation::POINT as P;
+            use windows::Win32::Graphics::Gdi::ClientToScreen;
+            use windows::Win32::UI::Input::KeyboardAndMouse::*;
+            use windows::Win32::UI::WindowsAndMessaging::*;
+            clipboard::panel::init();
+            clipboard::winv::set_enabled(true);
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            let send = |vk: u16, up: bool| {
+                let input = INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: VIRTUAL_KEY(vk),
+                            wScan: 0,
+                            dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) },
+                            time: 0,
+                            dwExtraInfo: 0,
+                        },
+                    },
+                };
+                unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) };
+            };
+            send(VK_LWIN.0, false);
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            send(b'V' as u16, false);
+            send(b'V' as u16, true);
+            send(VK_LWIN.0, true);
+            // 后台线程到点点一下第二行（DPI 96 下 y = 118 + 54*1.5 = 199）
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(1200));
+                let h = unsafe { FindWindowW(windows::core::w!("ZhuxiaClipboardPanel"), None) }
+                    .unwrap_or_default();
+                if h.is_invalid() {
+                    println!("点之前面板就不在");
+                    return;
+                }
+                let mut pt = P { x: 250, y: 199 };
+                unsafe { let _ = ClientToScreen(h, &mut pt); }
+                unsafe { let _ = SetCursorPos(pt.x, pt.y); }
+                std::thread::sleep(std::time::Duration::from_millis(120));
+                for f in [MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP] {
+                    let input = INPUT {
+                        r#type: INPUT_MOUSE,
+                        Anonymous: INPUT_0 {
+                            mi: MOUSEINPUT { dx: 0, dy: 0, mouseData: 0, dwFlags: f, time: 0, dwExtraInfo: 0 },
+                        },
+                    };
+                    unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) };
+                    std::thread::sleep(std::time::Duration::from_millis(60));
+                }
+                println!("已点击 {},{}", pt.x, pt.y);
+            });
+            // 主线程泵消息：面板的输入全在这条消息循环里处理
+            unsafe {
+                let end = std::time::Instant::now() + std::time::Duration::from_millis(3000);
+                let mut msg = MSG::default();
+                while std::time::Instant::now() < end {
+                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+            println!("点完之后 panel visible={}", clipboard::panel::is_visible());
         }
         "winv" => {
             use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -483,23 +850,46 @@ C:/Windows/explorer.exe", None, "Explorer", 1_200_000));
             println!("write={}", clipboard::win_clip::write_image_file(&path));
             println!("native={:?}", clipboard::win_clip::read_native_image().map(|(b, e, _)| (b.len(), e)));
         }
-        "rclick" => {
-            use windows::Win32::Foundation::{LPARAM, WPARAM};
+        // `mclick <x> <y>`：真点一下（SendInput，走系统的命中测试与焦点流程）。
+        // 旧的 `click` 是 SendMessage 伪造消息，绕过了命中测试，测不出"点不动"。
+        "mclick" => {
+            use windows::Win32::Foundation::POINT as P;
+            use windows::Win32::Graphics::Gdi::ClientToScreen;
+            use windows::Win32::UI::Input::KeyboardAndMouse::*;
             use windows::Win32::UI::WindowsAndMessaging::*;
             let x: i32 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(120);
-            let y: i32 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(160);
-            let title: Vec<u16> = "驻匣 · 剪贴板".encode_utf16().chain(std::iter::once(0)).collect();
-            unsafe {
-                if let Ok(h) = FindWindowW(windows::core::PCWSTR::null(), windows::core::PCWSTR(title.as_ptr())) {
-                    let mut r = windows::Win32::Foundation::RECT::default();
-                    let _ = GetWindowRect(h, &mut r);
-                    let _ = SetCursorPos(r.left + x, r.top + y);
-                    let lp = LPARAM(((y as isize) << 16) | (x as isize & 0xFFFF));
-                    // 菜单是模态的：这条消息要等菜单关掉才返回。
-                    let _ = SendMessageW(h, WM_RBUTTONUP, WPARAM(0), lp);
-                    println!("menu closed");
-                }
+            let y: i32 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(200);
+            let h = unsafe { FindWindowW(windows::core::w!("ZhuxiaClipboardPanel"), None) }
+                .unwrap_or_default();
+            if h.is_invalid() {
+                println!("面板没开");
+                return;
             }
+            let mut pt = P { x, y };
+            unsafe {
+                let _ = ClientToScreen(h, &mut pt);
+                let _ = SetCursorPos(pt.x, pt.y);
+                // 修饰键状态：Ctrl+点击 是"多选"，Win 还按着会让粘贴变成 Win+Ctrl+V。
+                // 这两件事在"点了没反应"的现象里最难查，先打出来。
+                use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+                let st = |vk: i32| if GetAsyncKeyState(vk) < 0 { "按下" } else { "-" };
+                println!(
+                    "修饰键：ctrl={} alt={} shift={} lwin={} rwin={}",
+                    st(0x11), st(0x12), st(0x10), st(0x5B), st(0x5C)
+                );
+                std::thread::sleep(std::time::Duration::from_millis(120));
+                let flags = [MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP];
+                for f in flags {
+                    let input = INPUT {
+                        r#type: INPUT_MOUSE,
+                        Anonymous: INPUT_0 { mi: MOUSEINPUT { dx: 0, dy: 0, mouseData: 0, dwFlags: f, time: 0, dwExtraInfo: 0 } },
+                    };
+                    SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+                    std::thread::sleep(std::time::Duration::from_millis(60));
+                }
+                println!("clicked {},{}(screen {},{}）", x, y, pt.x, pt.y);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(600));
         }
         "hover" => {
             use windows::Win32::Foundation::{LPARAM, WPARAM};
@@ -861,6 +1251,142 @@ C:/Windows/explorer.exe", None, "Explorer", 1_200_000));
             });
             let _ = hwnd;
             zx_ui::window::run_loop();
+        }
+        // 拿历史里最新一条图片走一遍「另存为」的落盘路径（不弹对话框）。
+        // 验证的是真实附件：盘上是 DPAPI 密文，存出来必须是能打开的明文。
+        "saveimg" => {
+            let out_dir = args
+                .get(2)
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| std::env::temp_dir().join("zx-saveimg"));
+            let _ = std::fs::create_dir_all(&out_dir);
+            let q = clipboard::store::Query {
+                filter: Some(clipboard::store::Filter::Images),
+                ..Default::default()
+            };
+            let img = {
+                let s = clipboard::store::store().lock().unwrap();
+                s.list(&q).into_iter().next()
+            };
+            let Some(e) = img else {
+                println!("历史里没有图片");
+                return;
+            };
+            println!(
+                "#{} content={} ext={:?} 盘上密文={}",
+                e.id,
+                e.content,
+                e.ext,
+                clipboard::store::Store::attachment_is_protected(&e.content)
+            );
+            let target = out_dir.join(clipboard::save::default_name(&e));
+            match clipboard::save::save_as(&e, &target) {
+                Ok(p) => {
+                    let n = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                    let head = clipboard::save::sniff_ext(&std::fs::read(&p).unwrap_or_default());
+                    println!("已保存 {}（{n} 字节，嗅探={head:?}）", p.display());
+                }
+                Err(msg) => println!("保存失败：{msg}"),
+            }
+        }
+        // 对着面板第 N 行发一次右键，把菜单拍下来（验证菜单项与置灰状态）。
+        // 用法：先把 `panel` 模式跑起来，再 `rclick out.png [row]`。
+        "rclick" => {
+            use windows::Win32::Foundation::{POINT as P, LPARAM, WPARAM};
+            use windows::Win32::Graphics::Gdi::ClientToScreen;
+            use windows::Win32::UI::HiDpi::GetDpiForWindow;
+            use windows::Win32::UI::WindowsAndMessaging::*;
+            let out = args.get(2).cloned().unwrap_or_else(|| "menu.png".into());
+            let row: i32 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(0);
+            let h = unsafe { FindWindowW(windows::core::w!("ZhuxiaClipboardPanel"), None) }
+                .unwrap_or_default();
+            if h.is_invalid() {
+                println!("面板没开");
+                return;
+            }
+            let scale = unsafe { GetDpiForWindow(h) } as f32 / 96.0;
+            // 与 panel.rs 的 DIP 常量对齐：PAD=12、BODY_Y=118、ROW_H=54
+            let cx = (12.0 + 120.0) * scale;
+            let cy = (118.0 + 54.0 * (row as f32 + 0.5)) * scale;
+            let mut pt = P { x: cx as i32, y: cy as i32 };
+            unsafe {
+                // TrackPopupMenu 要求窗口在前台，否则菜单刚开就被当成"点在外面"关掉。
+                let _ = SetForegroundWindow(h);
+                let _ = ClientToScreen(h, &mut pt);
+                let _ = SetCursorPos(pt.x, pt.y);
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                // 面板是从 GetCursorPos 取菜单位置的，所以光标必须先挪过去。
+                let lp = ((cy as i32) << 16) | (cx as i32 & 0xFFFF);
+                let _ = PostMessageW(h, WM_RBUTTONUP, WPARAM(0), LPARAM(lp as isize));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(800));
+            shot(&out);
+            println!("已拍 {out}（row={row}）");
+            // 菜单是模态的，退出前把它取消掉，否则面板线程卡在 TrackPopupMenu 里。
+            unsafe {
+                let menu = FindWindowW(windows::core::w!("#32768"), None).unwrap_or_default();
+                if !menu.is_invalid() {
+                    let _ = PostMessageW(menu, WM_KEYDOWN, WPARAM(0x1B), LPARAM(0));
+                }
+            }
+        }
+        // `key alt+c` / `key down` / `key enter` —— 真的用 SendInput 敲键盘，
+        // 等价于用户手动按。用来测「面板唤出来之后还能不能操作」。
+        "sendkey" => {
+            use windows::Win32::UI::Input::KeyboardAndMouse::*;
+            let combo = args.get(2).cloned().unwrap_or_default().to_ascii_lowercase();
+            let mut parts: Vec<&str> = combo.split('+').filter(|s| !s.is_empty()).collect();
+            let main = parts.pop().unwrap_or("");
+            let mut mods: Vec<u16> = Vec::new();
+            for m in parts {
+                match m {
+                    "alt" => mods.push(VK_MENU.0),
+                    "ctrl" => mods.push(VK_CONTROL.0),
+                    "shift" => mods.push(VK_SHIFT.0),
+                    "win" => mods.push(VK_LWIN.0),
+                    _ => {}
+                }
+            }
+            let vk: u16 = match main {
+                "down" => VK_DOWN.0,
+                "up" => VK_UP.0,
+                "enter" => VK_RETURN.0,
+                "esc" => VK_ESCAPE.0,
+                "tab" => VK_TAB.0,
+                "del" => VK_DELETE.0,
+                "space" => VK_SPACE.0,
+                s if s.chars().count() == 1 => s.to_ascii_uppercase().as_bytes()[0] as u16,
+                _ => {
+                    println!("不认识的键：{main}");
+                    return;
+                }
+            };
+            let send = |vk: u16, up: bool| {
+                let input = INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: VIRTUAL_KEY(vk),
+                            wScan: 0,
+                            dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) },
+                            time: 0,
+                            dwExtraInfo: 0,
+                        },
+                    },
+                };
+                unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) };
+            };
+            for m in &mods {
+                send(*m, false);
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            send(vk, false);
+            send(vk, true);
+            for m in mods.iter().rev() {
+                send(*m, true);
+            }
+            println!("sent {combo}");
+            std::thread::sleep(std::time::Duration::from_millis(500));
         }
         _ => {
             let secs: u64 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(15);

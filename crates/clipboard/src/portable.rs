@@ -410,12 +410,30 @@ fn ensure_com() {
 }
 
 /// 保存对话框，返回用户选的路径。`filter` 用「说明\0模式\0…\0\0」格式。
-pub fn pick_save(title: &str, filter: &str, default_name: &str, owner: HWND) -> Option<PathBuf> {
+///
+/// `dir` 是打开时定位的目录（不存在就忽略，交给系统记忆上次的位置）。
+/// 默认后缀从 `default_name` 的后缀推——以前写死成 `zxcb`，导致「把图片存成
+/// 文件」选了 PNG 过滤器、名字不写后缀时会得到 `图片_时间.zxcb`。
+pub fn pick_save(
+    title: &str,
+    filter: &str,
+    default_name: &str,
+    dir: Option<&Path>,
+    owner: HWND,
+) -> Option<PathBuf> {
     ensure_com();
     let filter: Vec<u16> = filter.encode_utf16().collect();
     let title: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
     let mut buf: Vec<u16> = default_name.encode_utf16().collect();
     buf.resize(1024, 0);
+    let def: Vec<u16> = Path::new(default_name)
+        .extension()
+        .map(|x| x.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect())
+        .unwrap_or_default();
+    let init: Vec<u16> = dir
+        .filter(|d| d.is_dir())
+        .map(|d| d.as_os_str().to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect())
+        .unwrap_or_default();
     let mut ofn = OPENFILENAMEW {
         lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
         hwndOwner: owner,
@@ -423,7 +441,16 @@ pub fn pick_save(title: &str, filter: &str, default_name: &str, owner: HWND) -> 
         lpstrFile: windows::core::PWSTR(buf.as_mut_ptr()),
         nMaxFile: buf.len() as u32,
         lpstrTitle: windows::core::PCWSTR(title.as_ptr()),
-        lpstrDefExt: windows::core::w!("zxcb"),
+        lpstrInitialDir: if init.is_empty() {
+            windows::core::PCWSTR::null()
+        } else {
+            windows::core::PCWSTR(init.as_ptr())
+        },
+        lpstrDefExt: if def.is_empty() {
+            windows::core::PCWSTR::null()
+        } else {
+            windows::core::PCWSTR(def.as_ptr())
+        },
         Flags: OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR,
         ..Default::default()
     };

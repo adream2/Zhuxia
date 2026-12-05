@@ -284,7 +284,7 @@ pub fn recognize_region(
             }
             let dst_w = ((seg_src as f32 * ratio).round() as i32).clamp(16, REC_MAX_W);
             if let Ok((t, s)) = rec_segment_scored(e, canvas, (x + x_src, y, seg_src, h), dst_w) {
-                text.push_str(&t);
+                append_overlapped(&mut text, &t);
                 worst = worst.min(s);
             }
             if x_src + seg_src >= w {
@@ -323,14 +323,72 @@ pub struct TextRow {
     pub parts: Vec<(i32, i32, String)>,
 }
 
+/// 两个识别片段之间要不要补空格。
+///
+/// OCR 会把一行文字在**任意位置**切成多段：det 按连通域切，系统 OCR 按"词"切。
+/// 早先无条件补空格，中文就成了"今 天 天 气"——中文排版里字距本身就是空隙，补空格
+/// 是错的；英文一个词被切开时同理。
+///
+/// 判据是**几何间隙相对字高**：正常字距远小于半个字高，真正的空格/分栏才是这个量级。
+/// 两条引擎（PaddleOCR 的 det 碎片、系统 OCR 的 word）共用这一条规则。
+pub(crate) fn needs_space(prev: &str, next: &str, gap: f32, char_h: f32) -> bool {
+    if prev.is_empty() || next.is_empty() {
+        return false;
+    }
+    let h = char_h.max(1.0);
+    let wide = |c: char| {
+        matches!(
+            c as u32,
+            // CJK 部首 ~ 统一表意文字（含中日韩标点、假名）、全角形式、扩展 B+
+            0x2E80..=0x9FFF | 0xFF00..=0xFFEF | 0x20000..=0x2FA1F
+        )
+    };
+    let boundary_wide =
+        prev.chars().next_back().is_some_and(wide) || next.chars().next().is_some_and(wide);
+    if boundary_wide {
+        // 中文里"真有间隔"通常是分栏或缩进，得比一个字高出不少才算；
+        // 字距松一点的排版（0.5 字宽左右）不补，否则就是"每 个 字 一 个 空 格"
+        gap > h * 1.2
+    } else {
+        // 拉丁文字词间距约 0.3 字高；同一个词被切开的间隙远小于这个
+        gap > h * 0.18
+    }
+}
+
+/// 拼接长行切段的结果，吃掉段间重叠造成的重复字。
+///
+/// 长行超过 `REC_MAX_W` 会按 `REC_OVERLAP` 源像素切段，重叠那一截会被识别两次，
+/// 于是"…适合出门散步。"变成"…适合出门散步步"。段数少、重叠也短，直接比对
+/// "已累积的尾部"和"新段的头部"，重合的字符跳过。
+fn append_overlapped(dst: &mut String, seg: &str) {
+    const MAX_DUP: usize = 3;
+    let prev: Vec<char> = dst.chars().collect();
+    let cur: Vec<char> = seg.chars().collect();
+    let max = MAX_DUP.min(prev.len()).min(cur.len());
+    for k in (1..=max).rev() {
+        if prev[prev.len() - k..] == cur[..k] {
+            dst.push_str(&cur[k..].iter().collect::<String>());
+            return;
+        }
+    }
+    dst.push_str(seg);
+}
+
 impl TextRow {
     pub fn text(&self) -> String {
+        let h = (self.bottom - self.top).max(1) as f32;
         let mut out = String::new();
-        for (i, (_, _, t)) in self.parts.iter().enumerate() {
-            if i > 0 {
-                out.push(' ');
+        // 上一段的 (文本, 右边界)：决定这一段前面要不要空格
+        let mut prev: Option<(String, i32)> = None;
+        for (x, w, t) in self.parts.iter() {
+            if let Some((pt, pr)) = &prev {
+                let gap = (*x - *pr) as f32;
+                if needs_space(pt, t, gap, h) {
+                    out.push(' ');
+                }
             }
             out.push_str(t);
+            prev = Some((t.clone(), x + w));
         }
         out
     }
@@ -648,7 +706,7 @@ fn recognize_line(e: &mut Engine, canvas: &Canvas, b: BBox) -> Result<String, St
         let dst_w = ((seg_src as f32 * ratio).round() as i32).clamp(16, REC_MAX_W);
         let rect = (bx + x_src, by, seg_src, bh);
         if let Ok(t) = rec_segment(e, canvas, rect, dst_w) {
-            text.push_str(&t);
+            append_overlapped(&mut text, &t);
         }
         if x_src + seg_src >= bw {
             break;
@@ -825,6 +883,44 @@ mod tests {
             assert_eq!(dh % 32, 0);
             assert!(dw <= DET_LIMIT + 31 && dh <= DET_LIMIT + 31);
         }
+    }
+
+    #[test]
+    fn join_lines_does_not_space_cjk_fragments() {
+        // det 把中文按连通域切成"每字一框"是常态，片段之间不许补空格
+        let items = vec![
+            (0, 24, 0, 22, "今".to_string()),
+            (0, 24, 26, 22, "天".to_string()),
+            (0, 24, 52, 22, "很".to_string()),
+            (0, 24, 78, 22, "好".to_string()),
+        ];
+        assert_eq!(join_lines(items), "今天很好");
+    }
+
+    #[test]
+    fn join_lines_keeps_word_gap_in_latin() {
+        // 英文两个词分开时那个空格要留住
+        let items = vec![
+            (0, 20, 0, 40, "hello".to_string()),
+            (0, 20, 48, 40, "world".to_string()),
+        ];
+        assert_eq!(join_lines(items), "hello world");
+    }
+
+    #[test]
+    fn overlapped_segments_drop_duplicate_char() {
+        let mut s = String::from("你好世界");
+        append_overlapped(&mut s, "世界和平");
+        assert_eq!(s, "你好世界和平");
+
+        let mut s = String::from("abc");
+        append_overlapped(&mut s, "def");
+        assert_eq!(s, "abcdef");
+
+        // 真正的重复字（前后段没有重合）不能被吃掉
+        let mut s = String::from("看看");
+        append_overlapped(&mut s, "书");
+        assert_eq!(s, "看看书");
     }
 
     #[test]

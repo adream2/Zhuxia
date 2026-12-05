@@ -587,6 +587,19 @@ fn spawn_overlay(frame: Option<Frame>, doc: Option<Canvas>, hidden: Vec<HWND>,
             }
             o.paint();
         });
+        // 自检钩子之二：直接跑一个动作。用来验证"选区阶段就能 OCR / 二维码 / 钉图"
+        // 这条路径——`do_ocr` 要 `self.doc`，没先切图它只会安静地什么都不做。
+        if let Ok(name) = std::env::var("ZHUXIA_CAPTURE_SELFTEST_ACT") {
+            let act = match name.as_str() {
+                "ocr" => Some(Act::Ocr),
+                "qr" => Some(Act::Qr),
+                "pin" => Some(Act::Pin),
+                _ => None,
+            };
+            if let Some(act) = act {
+                with_ov(|o| o.run(act));
+            }
+        }
     }
     if let Ok(v) = std::env::var("ZHUXIA_CAPTURE_SELFTEST_UI") {
         // "1" = 默认 1.2s；也可以直接给毫秒数（截图核对面板时要留更久）
@@ -1225,7 +1238,7 @@ impl Ov {
                 stitch::count()
             ),
             _ if self.stage == Stage::Selected => format!(
-                "拖边角改大小 · 拖选区移动 · 方向键微调 · Enter 标注 · Ctrl+C 复制 · Esc 取消{pick}"
+                "拖边角改大小 · 拖选区移动 · 方向键微调 · Enter 标注 · Ctrl+O 识别 · Ctrl+C 复制 · Esc 取消{pick}"
             ),
             _ if self.chain.is_empty() => {
                 format!("拖动框选区域 · 单击控件{pick} · Esc 退出")
@@ -1545,15 +1558,31 @@ impl Ov {
     /// 所以 `over_ui`、按下判定、光标手型都不需要另开一套。
     fn paint_bar(&mut self, slots: &[Slot], anchor: RECT, s: f32) {
         let t = self.tk;
-        let total_w = slots
+        let raw = slots
             .iter()
             .map(|slot| match slot {
                 Slot::Btn(_, w) | Slot::Primary(_, w) => *w,
                 Slot::Sep => SEP_W * s,
             })
             .sum::<f32>()
-            + GAP * (slots.len() as f32 - 1.0)
+            + GAP * s * (slots.len() as f32 - 1.0)
             + BAR_PAD * 2.0 * s;
+        // 太宽就整体缩一档：`clamp(6, max_x)` 在 max_x < 6 时会 panic，
+        // 而且被裁到屏幕外的按钮点不到。选区工具条现在有十个槽，窄屏 + 高缩放真会撞上。
+        let avail = (self.vw as f32 - 12.0 * s).max(140.0);
+        let fit = if raw > avail { avail / raw } else { 1.0 };
+        let s = s * fit;
+        let slots: Vec<Slot> = slots
+            .iter()
+            .map(|slot| match *slot {
+                Slot::Btn(a, w) => Slot::Btn(a, w * fit),
+                Slot::Primary(a, w) => Slot::Primary(a, w * fit),
+                Slot::Sep => Slot::Sep,
+            })
+            .collect();
+        let slots = &slots[..];
+        // 缩放后总宽就是原宽 × fit，不用再按槽位重算一遍（重算时漏乘 `s` 过一次）
+        let total_w = raw * fit;
         let total_h = BAR_H * s;
         let max_x = (self.vw as f32 - total_w - 6.0 * s).max(6.0 * s);
         let sx = (((anchor.left + anchor.right) as f32 / 2.0 - total_w / 2.0) - self.vx as f32)
@@ -1589,12 +1618,20 @@ impl Ov {
         }
     }
 
-    /// 选区阶段的操作条（松手后就停在这一步）：左「标注」、右「保存 / 复制 / 取消」。
+    /// 选区阶段的操作条（松手后就停在这一步）。
+    ///
+    /// 左边「标注」主操作，右边输出/取消；中间那组（识别文字 / 二维码 / 钉图）是
+    /// **不需要标注就能做的事**——用户框完一块文字想直接 OCR，没道理逼他先点「标注」
+    /// 进编辑态再找一遍同样的按钮。三者都走 `run()` 里"先切成图再做"的那条路径。
     fn paint_selbar(&mut self, s: f32) {
         let bh = BTN * s;
         let w = self.primary_w("标注", s);
         let slots = [
             Slot::Primary(Act::Annotate, w),
+            Slot::Sep,
+            Slot::Btn(Act::Ocr, bh),
+            Slot::Btn(Act::Qr, bh),
+            Slot::Btn(Act::Pin, bh),
             Slot::Sep,
             Slot::Btn(Act::Save, bh),
             Slot::Btn(Act::Copy, bh),
@@ -2817,8 +2854,11 @@ impl Ov {
         }
         // 输出类动作在"可调整选区"阶段也要能用：先把当前选区切成图（标注会按原点对齐），
         // 再走同一条合成路径——否则从这里复制出来的东西会绕过美化和样式。
-        if matches!(act, Act::Copy | Act::Save | Act::Upload | Act::Pin | Act::Qr)
-            && self.stage != Stage::Editing
+        // OCR 同理：`do_ocr` 拿的是 `self.doc`，不先切图它只会安静地什么都不做。
+        if matches!(
+            act,
+            Act::Copy | Act::Save | Act::Upload | Act::Pin | Act::Qr | Act::Ocr
+        ) && self.stage != Stage::Editing
         {
             if !self.sel_ok() {
                 return;
@@ -3658,6 +3698,13 @@ impl Ov {
                 k if k == b'Q' as u16 => {
                     if self.stage == Stage::Selected && self.sel_ok() {
                         self.run(Act::Qr);
+                        return true;
+                    }
+                }
+                // 提示气泡一直写着 Ctrl+O，但以前只绑了编辑态——选区阶段按了没反应
+                k if k == b'O' as u16 => {
+                    if self.stage == Stage::Selected && self.sel_ok() {
+                        self.run(Act::Ocr);
                         return true;
                     }
                 }

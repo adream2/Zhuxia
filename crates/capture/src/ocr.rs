@@ -16,9 +16,9 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, EndPaint, GetDC, InvalidateRect,
-    ReleaseDC, SetBkColor, SetBkMode, SetTextColor, UpdateWindow, CLIP_DEFAULT_PRECIS,
+    ReleaseDC, SetBkColor, SetBkMode, SetTextColor, CLIP_DEFAULT_PRECIS,
     CLEARTYPE_QUALITY, DEFAULT_CHARSET, DEFAULT_PITCH, HDC, HGDIOBJ, OUT_DEFAULT_PRECIS,
-    PAINTSTRUCT, TRANSPARENT,
+    PAINTSTRUCT, OPAQUE, TRANSPARENT,
 };
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
@@ -86,7 +86,41 @@ fn run_ocr(png: &[u8]) -> windows::core::Result<String> {
     let bitmap = decoder.GetSoftwareBitmapAsync()?.get()?;
     let engine = OcrEngine::TryCreateFromUserProfileLanguages()?;
     let result = engine.RecognizeAsync(&bitmap)?.get()?;
-    Ok(result.Text()?.to_string())
+    join_result(&result)
+}
+
+/// 把系统 OCR 的识别结果拼成文本。
+///
+/// **不能用 `result.Text()`**：它把所有词直接串起来，中文是逐字成词的，于是每两个
+/// 汉字之间都多一个空格（"今 天 天 气 很 好"），换行也在这一步丢掉了。
+/// 这里按 `Lines()` → `Words()` 逐层取，词间空格交给 [`crate::ppocr::needs_space`]
+/// 按几何间隙判断：中文不补，英文该有的空格保留。
+fn join_result(result: &windows::Media::Ocr::OcrResult) -> windows::core::Result<String> {
+    let mut out = String::new();
+    let lines = result.Lines()?;
+    for li in 0..lines.Size()? {
+        let line = lines.GetAt(li)?;
+        if li > 0 {
+            out.push('\n');
+        }
+        let words = line.Words()?;
+        let mut prev: Option<(String, windows::Foundation::Rect)> = None;
+        for wi in 0..words.Size()? {
+            let word = words.GetAt(wi)?;
+            let text = word.Text()?.to_string();
+            let rect = word.BoundingRect()?;
+            if let Some((pt, pr)) = &prev {
+                let gap = rect.X - (pr.X + pr.Width);
+                let h = pr.Height.max(rect.Height);
+                if crate::ppocr::needs_space(pt, &text, gap, h) {
+                    out.push(' ');
+                }
+            }
+            out.push_str(&text);
+            prev = Some((text, rect));
+        }
+    }
+    Ok(out)
 }
 
 /// 超大图先缩到 4000，系统 OCR 对超长图更稳。
@@ -137,6 +171,8 @@ static ACT_GEN: AtomicU64 = AtomicU64::new(0);
 const ACT_BACKLOG: usize = 8;
 /// `EM_SETSEL`
 const EM_SETSEL: u32 = 0x00B1;
+/// `EM_REPLACESEL`（wParam = TRUE 时进撤销栈）
+const EM_REPLACESEL: u32 = 0x00C2;
 
 struct ResultWin {
     hwnd: HWND,
@@ -171,6 +207,14 @@ thread_local! {
     static WIN: Cell<*mut ResultWin> = const { Cell::new(std::ptr::null_mut()) };
     /// `with_win` 的重入计数。嵌套调用 = 同时持有两个 `&mut ResultWin`，是 UB。
     static WIN_DEPTH: Cell<u32> = const { Cell::new(0) };
+    /// 有一帧 `WM_PAINT` 因为状态被外层握着而没画成，等守卫放开后再补一次重绘。
+    static PAINT_PENDING: Cell<bool> = const { Cell::new(false) };
+    /// `WM_CTLCOLOREDIT` 要的三色 + 刷子：`(brush, fg, bg)`。
+    ///
+    /// 这个分支必须能回答，而它恰好在 EDIT 绘制时**同步**回到窗口过程——如果要先
+    /// `with_win` 取一次状态，就等于在别的 `&mut` 里再开一个 `&mut`（见 with_win 的
+    /// 说明）。所以复制一份到 TLS，让子控件绘制路径完全不碰窗口状态。
+    static CTL: Cell<(isize, u32, u32)> = const { Cell::new((0, 0, 0)) };
 }
 
 static OLD_EDIT: AtomicIsize = AtomicIsize::new(0);
@@ -185,22 +229,52 @@ fn crlf(s: &str) -> String {
 /// 借到窗口状态的唯一入口。
 ///
 /// 用裸指针而不是 `RefCell`：窗口过程里到处是 `&mut`，`RefCell` 的借用检查会在
-/// 编译期之外炸成运行时 panic，而这里所有调用点都是"短借用、不嵌套"。
-/// 代价是编译器管不了重入——所以用一个深度计数在 debug 下把它变成一条明确的断言，
-/// 而不是让两个 `&mut` 悄悄同时存在（那是 UB，表现为偶发错绘/崩溃）。
+/// 编译期之外炸成运行时 panic。
+///
+/// **已经有人在借的时候返回 `None`，内层让路，不 panic。** 理由和剪贴板面板那边
+/// 一模一样（见 `zx_core::borrow`）：Win32 的同步重入是常态而不算写错——
+/// `TrackPopupMenu`、模态文件框、`ShowWindow` 里的 `WM_ACTIVATE`、
+/// `EM_REPLACESEL` 的 `EN_CHANGE` 通知，全都会在**调用点内部**把消息派发回来。
+/// 老实现是在这里 `debug_assert!`，而断言触发时守卫还没造出来、`Drop` 也不跑，
+/// 计数就永久留在 +1 —— 之后每一条消息都"嵌套"、每一条都 panic、再被
+/// `guard_proc!` 静默吞掉，界面表现为整个窗口死掉。
+///
+/// 顺带一个实测结论（省得下次再猜）：`SetWindowTextW` 发出的 `EN_CHANGE` 是
+/// **异步**的，守卫里调它不会重入；而 `EM_SETSEL`+`EM_REPLACESEL` 发的是**同步**的。
+/// 所以 [`write_edit_undo`] 必须在 `with_win` 外面调，[`ResultWin::apply_text`] 不必。
 fn with_win<R>(f: impl FnOnce(&mut ResultWin) -> R) -> Option<R> {
     let p = WIN.with(|c| c.get());
     if p.is_null() {
         return None;
     }
-    WIN_DEPTH.with(|d| {
-        let n = d.get() + 1;
-        d.set(n);
-        debug_assert!(n == 1, "with_win 不能嵌套：同一时刻只能有一个 &mut ResultWin");
-        let r = unsafe { f(&mut *p) };
-        d.set(n - 1);
-        Some(r)
-    })
+    let free = WIN_DEPTH.with(|d| {
+        if d.get() != 0 {
+            false
+        } else {
+            d.set(1);
+            true
+        }
+    });
+    if !free {
+        return None;
+    }
+    // 计数用守卫归零，而不是"函数末尾手动 -1"：`f` 里万一 panic（release 下也会，
+    // 比如索引越界），手写的那行就永远执行不到了。
+    let _depth = DepthGuard;
+    Some(unsafe { f(&mut *p) })
+}
+
+struct DepthGuard;
+
+impl Drop for DepthGuard {
+    fn drop(&mut self) {
+        WIN_DEPTH.with(|d| d.set(0));
+    }
+}
+
+/// 这份状态现在是不是正被某个守卫握着（区分「重入让路」和「窗口还没建」）。
+fn is_win_borrowed() -> bool {
+    WIN_DEPTH.with(|d| d.get() != 0)
 }
 
 pub fn is_open() -> bool {
@@ -281,6 +355,10 @@ pub fn show(text: String, doc_px: Option<(i32, i32, Vec<u8>)>, near: POINT) {
     win.edit = edit;
     win.font = make_font((13.5 * s).round() as i32);
     win.brush = unsafe { CreateSolidBrush(win.brush_color()).0 as isize };
+    {
+        let (bg, fg, _, _) = win.palette();
+        CTL.with(|c| c.set((win.brush, rgb(fg).0, bg)));
+    }
     // Win32 的 EDIT **只认 CRLF**：裸 LF 会被当成不可见字符吃掉，多行文本于是
     // 全挤成一行显示（用户反馈"识别结果没有换行"就是这个）。写进去之前统一成 CRLF。
     let body = zx_core::win::wide(&crlf(&win.text));
@@ -324,6 +402,7 @@ pub fn close() {
         return;
     }
     let win = unsafe { Box::from_raw(p) };
+    CTL.with(|c| c.set((0, 0, 0)));
     unsafe {
         // 子控件随父窗口一起销毁，字体和刷子要自己还
         let _ = DestroyWindow(win.hwnd);
@@ -345,7 +424,8 @@ fn fit_height(text: &str, w: i32, s: f32) -> i32 {
         .map(|l| (l.chars().count() as f32 / per_line).ceil().max(1.0))
         .sum::<f32>()
         .max(1.0);
-    (58.0 * s + rows.clamp(1.0, 40.0) * 21.0 * s + 34.0 * s).round() as i32
+    // 58 顶栏 + 行数×21 正文 + 44 底栏留白（底栏 22 高 + 上下各 11）
+    (58.0 * s + rows.clamp(1.0, 40.0) * 21.0 * s + 44.0 * s).round() as i32
 }
 
 fn make_font(px: i32) -> isize {
@@ -400,10 +480,13 @@ impl ResultWin {
     }
 
     /// 正文区（EDIT 的位置，物理像素）
+    ///
+    /// 底边必须和底栏按钮**留出间距**：按钮行从 `h - 32` 起，正文区若也收到 `h - 32`，
+    /// 正文外框（再外扩 4px）就正好压在按钮上沿——用户看到的就是"文本框底边和按钮重叠"。
     fn body_rect_i(&self) -> (i32, i32, i32, i32) {
         let pad = self.sc(18.0) as i32;
         let top = self.sc(58.0) as i32;
-        let bottom = self.h - self.sc(32.0) as i32;
+        let bottom = self.h - self.sc(44.0) as i32;
         (pad, top, (self.w - pad * 2).max(60), (bottom - top).max(40))
     }
 
@@ -419,9 +502,12 @@ impl ResultWin {
         self.draw_to(hdc);
         unsafe {
             ReleaseDC(self.hwnd, hdc);
-            // 子窗口（EDIT）在父窗口 BitBlt 时会被盖住，画完让它自己补一遍
-            let _ = InvalidateRect(self.edit, None, false);
-            let _ = UpdateWindow(self.edit);
+            // 子窗口（EDIT）不参与父窗口的 BitBlt，得让它自己补一遍。
+            // 但**不能**在这里 UpdateWindow：`draw()` 常常是从 EDIT 自己的消息处理
+            // 里被调起来的（EN_CHANGE → 行数提示刷新），同步 UpdateWindow 会在
+            // EDIT 还没画完的时候插进去再画一次，新旧两帧叠在一起就是叠字。
+            // 标脏交给消息循环，绘制时机由系统定。
+            let _ = InvalidateRect(self.edit, None, true);
         }
     }
 
@@ -433,18 +519,24 @@ impl ResultWin {
         let cr = self.copy_rect();
         let xr = self.close_rect();
         let bf = self.body_frame();
-        let acts: [RECT; 4] = [
+        let acts: [RECT; 5] = [
             self.act_rect(0),
             self.act_rect(1),
             self.act_rect(2),
             self.act_rect(3),
+            self.act_rect(4),
         ];
-        let act_labels: [String; 4] = [
+        let act_labels: [String; 5] = [
             self.act_label(0),
             self.act_label(1),
             self.act_label(2),
             self.act_label(3),
+            self.act_label(4),
         ];
+        // 提示行的矩形只有一个来源：`hint_rect()` 负责命中，这里照着它画。
+        // 以前绘制端自己算 `acts[4].right + 10s`、命中端算 `act_rect(3).right + 10s`，
+        // 加了第 5 个槽位之后两边错开 70 DIP，命中区整个盖住了「AI 整理」。
+        let hint = self.hint_rect();
         let lines = self.text.lines().count().max(1);
         let empty = self.text.trim().is_empty();
         let sub = match &self.status {
@@ -495,14 +587,15 @@ impl ResultWin {
             zx_ui::TextAlign::Center, zx_ui::VAlign::Center, false, false,
         );
 
-        // 底部动作条。表格是本地重识别，翻译/AI 走外壳注入的接口。
+        // 底部动作条。表格/整理是本地处理，翻译/AI 走外壳注入的接口。
         for (i, r) in acts.iter().enumerate() {
             let r = *r;
             let hot = match i {
-                0 => self.hover == 3,
-                1 => self.hover == 4,
-                2 => self.hover == 6,
-                _ => self.hover == 5,
+                0 => self.hover == 3, // 表格
+                1 => self.hover == 8, // 整理
+                2 => self.hover == 4, // 翻译
+                3 => self.hover == 6, // 语言
+                _ => self.hover == 5, // AI 整理
             };
             let (bw, bh) = ((r.right - r.left) as f32, (r.bottom - r.top) as f32);
             c.fill_round(
@@ -515,16 +608,18 @@ impl ResultWin {
                 zx_ui::TextAlign::Center, zx_ui::VAlign::Center, false, false,
             );
         }
-        let hint_x = acts[3].right as f32 + 10.0 * s;
         // 有待应用的结果时，这一行变成可点的入口；平时就是快捷键提示。
-        // 位置必须与 `hint_rect()` 一致——那边负责命中，这里负责画，差一个像素点击就落空。
-        let (hint, hint_color) = match &self.pending {
+        let (hint_text, hint_color) = match &self.pending {
             Some(_) => ("结果已就绪 · 点这行替换".to_string(), 0xFF2E90FAu32),
             None => ("Ctrl+A 全选 · Ctrl+C 复制 · Esc 关闭".to_string(), dim),
         };
         c.text_ex(
-            &hint,
-            hint_x, h - 32.0 * s, (w - hint_x - 18.0 * s).max(40.0), 22.0 * s, 10.5 * s,
+            &hint_text,
+            hint.left as f32,
+            hint.top as f32,
+            (hint.right - hint.left) as f32,
+            (hint.bottom - hint.top) as f32,
+            10.5 * s,
             hint_color,
             zx_ui::TextAlign::Near, zx_ui::VAlign::Center, false, false,
         );
@@ -537,25 +632,57 @@ impl ResultWin {
         edit_text(self.edit)
     }
 
-    /// 底部动作按钮：0=表格 1=翻译 2=语言下拉 3=AI 整理。
+    /// 底部动作按钮：0=表格 1=整理 2=翻译 3=语言下拉 4=AI 整理。
     /// 翻译和语言下拉贴在一起（中间不留缝），看起来是一个整体的分体按钮。
+    ///
+    /// 槽宽**必须**只在这里算一次：绘制（`draw_to`）和命中（`hit`）都走它，两边各算
+    /// 一遍就一定会在某次改动后错位——第 5 个槽位加进来时就是这么错的。
     fn act_rect(&self, i: usize) -> RECT {
         let pad = self.sc(18.0) as i32;
+        let gap = self.sc(6.0) as i32;
         let bh = self.sc(22.0) as i32;
         let top = self.h - self.sc(32.0) as i32;
+        let w0 = self.sc(64.0) as i32;
+        let w1 = self.sc(56.0) as i32;
+        // 「翻译·西班牙语」用固定 60 DIP 放不下（7 个汉字 ≈ 80 DIP），会压到紧贴的 ▾ 上，
+        // 所以这一槽按标签实际字数算宽；下限仍取 60，保持「翻译」单独出现时的原样
+        let w2 = (self.sc(60.0) as i32).max(self.label_w(&self.act_label(2)));
+        let w3 = self.sc(20.0) as i32;
+        let w4 = self.sc(64.0) as i32;
+        let x0 = pad;
+        let x1 = x0 + w0 + gap;
+        let x2 = x1 + w1 + gap;
+        let x3 = x2 + w2; // 和翻译之间不留缝：一个整体的分体按钮
+        let x4 = x3 + w3 + gap;
         let (left, w) = match i {
-            0 => (pad, self.sc(64.0) as i32),
-            1 => (pad + self.sc(70.0) as i32, self.sc(56.0) as i32),
-            2 => (pad + self.sc(126.0) as i32, self.sc(20.0) as i32),
-            _ => (pad + self.sc(150.0) as i32, self.sc(64.0) as i32),
+            0 => (x0, w0),
+            1 => (x1, w1),
+            2 => (x2, w2),
+            3 => (x3, w3),
+            _ => (x4, w4),
         };
         RECT { left, top, right: left + w, bottom: top + bh }
+    }
+
+    /// 标签的估算宽度（含左右内边距）。
+    ///
+    /// 用估算而不是 `canvas.measure`：`act_rect` 是 `&self`，而 measure 要
+    /// `&mut Canvas`（`draw_to` 里画布已经借出去了）。而且这里要的不是像素级精确——
+    /// 是"别把字挤出格子"，汉字按 1 em、ASCII 按 0.55 em 估已经够，天然和绘制端
+    /// 用同一个字号（11.5 DIP）和同一个标签来源（`act_label`）。
+    fn label_w(&self, text: &str) -> i32 {
+        let em: f32 = text
+            .chars()
+            .map(|c| if c.is_ascii() { 0.55 } else { 1.0 })
+            .sum();
+        self.sc(em * 11.5 + 12.0) as i32
     }
 
     fn act_label(&self, i: usize) -> String {
         match i {
             0 => "表格".into(),
-            1 => {
+            1 => "整理".into(),
+            2 => {
                 let l = crate::ocr_ai::lang_label(&self.lang);
                 if self.lang == "auto" {
                     "翻译".into()
@@ -563,7 +690,7 @@ impl ResultWin {
                     format!("翻译·{l}")
                 }
             }
-            2 => "▾".into(),
+            3 => "▾".into(),
             _ => "AI 整理".into(),
         }
     }
@@ -629,9 +756,12 @@ impl ResultWin {
         }
     }
 
-    /// 底栏那行提示的位置。有待应用结果时它是可点的，所以矩形要和绘制严格一致。
+    /// 底栏那行提示的位置。有待应用结果时它是可点的，所以绘制和命中都只认这一个矩形。
+    ///
+    /// 起点是**最后一个**动作槽的右边：加槽位时忘了同步这里，命中区就会跨到按钮上，
+    /// 点了「AI 整理」变成"用旧结果覆盖正文"。
     fn hint_rect(&self) -> RECT {
-        let left = self.act_rect(3).right + self.sc(10.0) as i32;
+        let left = self.act_rect(4).right + self.sc(10.0) as i32;
         let top = self.h - self.sc(32.0) as i32;
         RECT {
             left,
@@ -649,19 +779,21 @@ impl ResultWin {
         if inside(&self.close_rect()) {
             return 2;
         }
-        // 7 = 应用挂起的结果。只在真的挂着一份时才认，平时这一行是死区
-        if self.pending.is_some() && inside(&self.hint_rect()) {
-            return 7;
-        }
-        for i in 0..4 {
+        // 按钮先判：提示行的命中区是块宽矩形，压在哪个按钮上都是灾难
+        for i in 0..5 {
             if inside(&self.act_rect(i)) {
                 return match i {
                     0 => 3, // 表格
-                    1 => 4, // 翻译
-                    2 => 6, // 语言下拉
+                    1 => 8, // 整理
+                    2 => 4, // 翻译
+                    3 => 6, // 语言下拉
                     _ => 5, // AI 整理
                 };
             }
+        }
+        // 7 = 应用挂起的结果。只在真的挂着一份时才认，平时这一行是死区
+        if self.pending.is_some() && inside(&self.hint_rect()) {
+            return 7;
         }
         0
     }
@@ -748,9 +880,79 @@ fn pick_lang(hwnd: HWND) {
     }
 }
 
-/// 翻译前的一次性同意。
+/// 「整理」下拉：合并断行 / 删除空行 / 清理空格。
 ///
-/// 内置翻译会把**整段正文**发给第三方免费接口（有道 / Google）。OCR 的内容经常是
+/// 全是本地文本处理，不发请求、不问同意；写入走可撤销的替换（见 [`write_edit_undo`]），
+/// 用户看一眼不满意按 Ctrl+Z 就回去了。
+fn pick_tidy(hwnd: HWND) {
+    use crate::tidy::Tidy;
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else { return };
+        for (i, t) in Tidy::ALL.iter().enumerate() {
+            let name = zx_core::win::wide(t.label());
+            let _ = AppendMenuW(menu, MF_STRING, i + 1, PCWSTR(name.as_ptr()));
+        }
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let _ = SetForegroundWindow(hwnd);
+        let cmd = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN,
+            pt.x,
+            pt.y,
+            0,
+            hwnd,
+            None,
+        );
+        let _ = DestroyMenu(menu);
+        let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+        let idx = cmd.0 as usize;
+        if idx >= 1 && idx <= Tidy::ALL.len() {
+            run_tidy(Tidy::ALL[idx - 1]);
+        }
+    }
+}
+
+/// 跑一次整理。
+///
+/// 关键点：写 EDIT 必须放在 `with_win` **外面**——`EM_REPLACESEL` 会同步发出
+/// `EN_CHANGE`，那个处理里还要 `with_win`，在已持有 `&mut` 时再借一次就是 UB。
+fn run_tidy(t: crate::tidy::Tidy) {
+    let Some((edit, before)) = with_win(|win| (win.edit, win.current_text())) else {
+        return;
+    };
+    if before.trim().is_empty() {
+        with_win(|win| {
+            win.status = Some("正文是空的".into());
+            win.draw();
+        });
+        return;
+    }
+    let after = t.apply(&before);
+    if after == before {
+        with_win(|win| {
+            win.status = Some(format!("{} · 没有可改的地方", t.label()));
+            win.draw();
+        });
+        return;
+    }
+    let delta = crate::tidy::line_delta(&before, &after);
+    write_edit_undo(edit, &after);
+    let note = if delta > 0 {
+        format!("{} · 少了 {delta} 行（Ctrl+Z 可撤销）", t.label())
+    } else {
+        format!("{} · 已完成（Ctrl+Z 可撤销）", t.label())
+    };
+    with_win(|win| {
+        win.text = after;
+        win.status = Some(note);
+        win.pending = None;
+        win.draw();
+    });
+}
+
+/// 翻译前的一次性同意。
+/// 内置翻译会把**整段正文**发给第三方免费接口（必应 / 有道 / Google）。OCR 的内容经常是
 /// 密码、验证码、私聊、内部文档——默认静默外发是不可接受的，所以第一次必须问。
 /// 配了自建 `translateUrl` 时不问：那是用户自己的服务。
 ///
@@ -760,7 +962,7 @@ fn ensure_translate_consent(hwnd: HWND) -> bool {
     if !c.translate_url.trim().is_empty() || c.translate_consent {
         return true;
     }
-    let body = "内置翻译会把这段文字发送到第三方免费接口（有道 / Google）。\n\n\
+    let body = "内置翻译会把这段文字发送到第三方免费接口（必应 / 有道 / Google）。\n\n\
                 如果内容里有密码、验证码或私人信息，建议先取消，\n\
                 改为在设置里填一个自建翻译接口（只多发给你自己的服务）。\n\n\
                 现在翻译吗？只问这一次，之后可在设置里改。";
@@ -868,6 +1070,27 @@ fn take_act(
     Some((act, res))
 }
 
+/// 整段替换 EDIT 的内容，且**保留撤销栈**。
+///
+/// `SetWindowTextW` 会把 EDIT 的撤销栈整个清空。整理是"先看一眼效果"的操作：
+/// 用户按 Ctrl+Z 应该能一步退回去，所以走 `EM_SETSEL(0,-1)` + `EM_REPLACESEL(TRUE)`，
+/// 那是一次可撤销的替换。
+///
+/// 调用方必须在 `with_win` **外面**调：`EM_REPLACESEL` 会同步发出 `EN_CHANGE`，
+/// 而那个处理里还要进 `with_win`（见该函数上方关于重入的说明）。
+fn write_edit_undo(edit: HWND, text: &str) {
+    if edit.is_invalid() {
+        return;
+    }
+    let body = zx_core::win::wide(&crlf(text));
+    unsafe {
+        let _ = SendMessageW(edit, EM_SETSEL, WPARAM(0), LPARAM(-1));
+        let _ = SendMessageW(edit, EM_REPLACESEL, WPARAM(1), LPARAM(body.as_ptr() as isize));
+        // 光标挪到开头：用户下一步是读结果，不是接着往下写
+        let _ = SendMessageW(edit, EM_SETSEL, WPARAM(0), LPARAM(0));
+    }
+}
+
 fn edit_text(edit: HWND) -> String {
     if edit.is_invalid() {
         return String::new();
@@ -973,6 +1196,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
 }
 
 unsafe fn wndproc_inner(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    let r = wndproc_msg(hwnd, msg, w, l);
+    // 重入期间被跳过的那一帧，等守卫确实放开再补。分两层就为了这个收尾：
+    // `wndproc_msg` 里每个分支的守卫都只活在该分支的块内，返回时计数一定回到 0。
+    if PAINT_PENDING.with(|f| f.get()) && !is_win_borrowed() {
+        PAINT_PENDING.with(|f| f.set(false));
+        let _ = InvalidateRect(hwnd, None, false);
+        // 子控件那一份也要补：跳过的分支连 `InvalidateRect(edit)` 都没执行
+        if let Some(edit) = with_win(|win| win.edit) {
+            let _ = InvalidateRect(edit, None, true);
+        }
+    }
+    r
+}
+
+unsafe fn wndproc_msg(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
 
     match msg {
         WM_MOUSEMOVE => {
@@ -1012,6 +1250,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                     let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
                 }
                 3 => run_table(hwnd),
+                8 => pick_tidy(hwnd),
                 4 => start_remote(hwnd, 4),
                 5 => start_remote(hwnd, 5),
                 6 => pick_lang(hwnd),
@@ -1058,12 +1297,16 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             LRESULT(0)
         }
         WM_COMMAND => {
-            // EN_CHANGE：用户改了正文，行数提示要跟着变
+            // EN_CHANGE：用户改了正文，行数提示要跟着变。
+            //
+            // 只同步文本、把父窗口标脏；**不要**在这里直接 draw()。这条消息是在
+            // EDIT 处理按键的调用栈里发出来的，此刻重画父窗口会连带动到子控件，
+            // 而 EDIT 自己还没画完——两帧叠加就是"编辑时文字重叠"的现场。
             let code = ((w.0 >> 16) & 0xFFFF) as u32;
             if code == 0x0300 {
                 with_win(|win| {
                     win.text = edit_text(win.edit);
-                    win.draw();
+                    let _ = InvalidateRect(win.hwnd, None, false);
                 });
             }
             LRESULT(0)
@@ -1095,19 +1338,16 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
         }
         WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => {
             let hdc = HDC(w.0 as *mut core::ffi::c_void);
-            let mut brush = 0isize;
-            let mut fg = COLORREF(0);
-            let mut bg = 0xFF1F1F1F;
-            with_win(|win| {
-                let (b, t, _, _) = win.palette();
-                bg = b;
-                fg = rgb(t);
-                brush = win.brush;
-            });
+            // 只读 TLS，不借窗口状态：这条路径是 EDIT 在自己绘制时同步回调进来的，
+            // 一旦 with_win 就嵌套成两个 `&mut ResultWin`（见 with_win 的说明）。
+            let (brush, fg, bg) = CTL.with(|c| c.get());
             if brush != 0 {
-                SetTextColor(hdc, fg);
+                SetTextColor(hdc, COLORREF(fg));
                 SetBkColor(hdc, rgb(bg));
-                SetBkMode(hdc, TRANSPARENT);
+                // **EDIT 必须是 OPAQUE**。设成 TRANSPARENT 时它逐行重绘不再填字形背景，
+                // 换行重排、删字之后旧字形留在原位，新字形压上去——就是用户看到的
+                // "编辑后文字重叠、看不全"。STATIC 没有增量重绘，保持透明。
+                SetBkMode(hdc, if msg == WM_CTLCOLOREDIT { OPAQUE } else { TRANSPARENT });
                 return LRESULT(brush);
             }
             LRESULT(0)
@@ -1115,12 +1355,20 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);
-            with_win(|win| win.draw_to(hdc));
+            let drawn = with_win(|win| win.draw_to(hdc)).is_some();
             let _ = EndPaint(hwnd, &ps);
-            // 父窗口重绘会把子控件裁掉，EndPaint 之后单独补一遍
+            // 拿到 `None` 又确实是"外层正握着状态"（不是"窗口还没建"），说明这一帧
+            // 没画成。**不能立刻 `InvalidateRect`**：菜单/模态框会长时间握着守卫，
+            // 于是变成"标脏→重绘→跳过→再标脏"的 100% CPU 自旋。挂个标记，
+            // 等 `wndproc_inner` 收尾时确认守卫已放开再补。
+            if !drawn && is_win_borrowed() {
+                PAINT_PENDING.with(|f| f.set(true));
+                return LRESULT(0);
+            }
+            // 父窗口重绘会把子控件裁掉，EndPaint 之后单独标脏补一遍。
+            // 同上：异步，别在 WM_PAINT 里同步 UpdateWindow 子控件。
             with_win(|win| {
-                let _ = InvalidateRect(win.edit, None, false);
-                let _ = UpdateWindow(win.edit);
+                let _ = InvalidateRect(win.edit, None, true);
             });
             LRESULT(0)
         }
