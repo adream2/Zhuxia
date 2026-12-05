@@ -10,8 +10,22 @@
 mod modules;
 mod ocr_ai;
 mod panel;
+mod updater;
 
 fn main() {
+    // 0. 先把"裸名 DLL 搜索"关掉。
+    //
+    // 必须在任何窗口/线程/DLL 加载之前：默认搜索顺序第一位是 exe 目录，而便携版通常
+    // 解压在用户可写的目录。放一个 `uxtheme.dll` 进去，下次启动就是**以管理员加载它**。
+    zx_core::win::harden_dll_search();
+
+    // 自更新安装器：`--apply-update <目标exe> <新exe>`。
+    // 必须放在**所有**分支之前——这是旧 exe 的副本，醒来只做一件事：
+    // 等主进程松手、替换文件、拉起新版本，然后退出。
+    if let Some(code) = updater::handle_cli(&std::env::args().collect::<Vec<_>>()) {
+        std::process::exit(code);
+    }
+
     // 设置面板：独立进程（关掉即退出，WebView2 的内存全部还给系统）
     if std::env::args().any(|a| a == "--settings") {
         zx_ui::window::init_dpi();
@@ -163,6 +177,90 @@ fn main() {
         std::process::exit(if ok.is_ok() { 0 } else { 1 });
     }
 
+    // 更新链路自检：查 → 下载 → 校验 → 解压，产物只落在 update/staging/selftest，
+    // **不安装、不退出常驻**。专门用来回答"源通不通、包对不对、校验过不过"。
+    if std::env::args().any(|a| a == "--update-selftest") {
+        let _ = zx_core::cfg::load();
+        let rel = match zx_core::update::check() {
+            Ok(r) => r,
+            Err(e) => {
+                println!("FAIL check: {e}");
+                std::process::exit(1);
+            }
+        };
+        println!("OK check: {}", rel.tag);
+        let Some(asset) = zx_core::update::installer_asset(&rel).cloned() else {
+            println!("FAIL asset: 该版本没有 win-x64 运行产物");
+            std::process::exit(1);
+        };
+        println!("ASSET: {}（{} 字节）", asset.name, asset.size);
+        let dir = zx_core::update::update_dir().join("staging").join("selftest");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut mark = 0u64;
+        let dl = match zx_core::update::download(&asset, &dir, &mut |got, total| {
+            if got / (4 * 1024 * 1024) != mark / (4 * 1024 * 1024) {
+                mark = got;
+                println!("  下载 {} / {}", got, total.map(|t| t.to_string()).unwrap_or_else(|| "?".into()));
+            }
+        }) {
+            Ok(d) => d,
+            Err(e) => {
+                println!("FAIL download: {e}");
+                std::process::exit(1);
+            }
+        };
+        println!("OK download: {} 字节", dl.bytes);
+        let mut failed = false;
+        match zx_core::update::verify_checksum(&dl.zip, &asset.name, &rel) {
+            Ok(()) => println!("OK verify: SHA256 一致"),
+            Err(e) => {
+                println!("FAIL verify: {e}");
+                failed = true;
+            }
+        }
+        if failed {
+            println!("（校验未通过，按 fail-closed 策略不会解压/安装）");
+            std::process::exit(1);
+        }
+        match zx_core::update::stage_installer(&dl.zip, &dir) {
+            Ok(p) => println!("OK stage: {}", p.display()),
+            Err(e) => {
+                println!("FAIL stage: {e}");
+                std::process::exit(1);
+            }
+        }
+        std::process::exit(0);
+    }
+
+    // 更新检查的诊断口：不建窗、不写配置，打一行结果。
+    if std::env::args().any(|a| a == "--check-update") {
+        let _ = zx_core::cfg::load();
+        match zx_core::update::check() {
+            Ok(rel) => {
+                println!(
+                    "OK: {}（当前 {}，{}）",
+                    rel.tag,
+                    env!("CARGO_PKG_VERSION"),
+                    if zx_core::update::is_newer(&rel.tag, env!("CARGO_PKG_VERSION")) {
+                        "有新版本"
+                    } else {
+                        "已是最新"
+                    }
+                );
+                match zx_core::update::installer_asset(&rel) {
+                    Some(a) => println!("ASSET: {} ({} 字节)", a.name, a.size),
+                    None => println!("ASSET: 缺失（该版本没有与 tag 对应的 win-x64 运行产物）"),
+                }
+                println!("PAGE: {}", zx_core::update::page_url(Some(&rel)));
+                std::process::exit(0);
+            }
+            Err(e) => {
+                println!("FAIL: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+
     // 手势诊断：把门控/配置/窗口状态一次打出来（不需要装钩子，也不改配置）
     if std::env::args().any(|a| a == "--gesture-doctor") {
         zx_ui::window::init_dpi();
@@ -282,6 +380,13 @@ fn main() {
     zx_ui::window::init_dpi();
     let (cfg, fresh) = zx_core::cfg::load();
     zx_core::log::info(format!("启动 v{}（全新安装={fresh}）", env!("CARGO_PKG_VERSION")));
+    // 目录可写 + 默认提权 = 同用户任何进程都能换掉本程序的文件。这条没法在代码里消掉，
+    // 只能记一笔，并让设置面板把这个事实摆出来。
+    if zx_core::win::run_dir_untrusted() {
+        zx_core::log::warn("程序目录当前用户可写：同用户进程可替换 exe/settings.yaml/OCR 模型，建议移到 Program Files");
+    }
+    // 上一次自更新留下的安装器副本 / 安装包：那时它们被锁着删不掉，现在可以清了
+    updater::cleanup_stale();
     zx_ui::window::set_apps_dark(!zx_core::win::apps_light());
 
     // ---- 1. 提权闸门 ----
@@ -345,6 +450,7 @@ fn main() {
     // ---- 4. 启动模块 ----
     // 设置面板走 Tauri（按需创建）；起不来就回退到原生设置页
     taskmon::set_panel_opener(panel::open);
+    taskmon::set_panel_page_opener(panel::open_page);
     taskmon::set_panel_closer(panel::close);
     // 托盘菜单的「截图 / 录屏」转给 capture（都走 trigger，投递到热键线程执行）
     taskmon::set_action_hook(|op| match op {

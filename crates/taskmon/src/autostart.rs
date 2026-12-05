@@ -16,7 +16,7 @@ pub fn refresh() {
 pub fn is_enabled() -> bool { ENABLED.load(std::sync::atomic::Ordering::Relaxed) }
 
 fn query() -> bool {
-    Command::new("schtasks")
+    Command::new(zx_core::win::system32("schtasks.exe"))
         .args(["/Query", "/TN", TASK])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -59,7 +59,7 @@ pub fn enable() -> bool {
     let mut bytes = vec![0xFFu8, 0xFE];
     for u in xml.encode_utf16() { bytes.extend_from_slice(&u.to_le_bytes()); }
     if std::fs::write(&path, bytes).is_err() { return false; }
-    let ok = Command::new("schtasks")
+    let ok = Command::new(zx_core::win::system32("schtasks.exe"))
         .args(["/Create", "/TN", TASK, "/XML", &path.to_string_lossy(), "/F"])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -72,7 +72,7 @@ pub fn enable() -> bool {
 }
 
 pub fn disable() -> bool {
-    let ok = Command::new("schtasks")
+    let ok = Command::new(zx_core::win::system32("schtasks.exe"))
         .args(["/Delete", "/TN", TASK, "/F"])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())

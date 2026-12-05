@@ -139,17 +139,20 @@ function pageCapture() {
   const oc = h("div", "card");
   const st = OCRP;
   const engine = st ? st.engine : "…";
-  oc.append(row("当前引擎", st && st.installed
+  oc.append(row("当前引擎", st && st.damaged
+      ? "模型文件还在，但内容和安装时记录的哈希对不上（下载不全或被改过），已回退系统 OCR；点下面「重新下载」修复"
+      : st && st.installed
       ? "已装 PaddleOCR：中文、小字、表格明显更准；出错会自动回退系统 OCR"
       : "未装模型：用 Windows 自带 OCR（免下载，但中文识别弱一些）",
     h("b", "", engine)));
   oc.append(row("模型文件", st ? (st.dir || "") : "ocr/", null,
-    false, st ? h("span", "hint", st.installed ? fmtMB(st.bytes) : "未安装（约 15 MB）") : null));
+    false, st ? h("span", "hint", st.damaged ? "已损坏（约 15 MB，需重新下载）"
+      : st.installed ? fmtMB(st.bytes) : "未安装（约 15 MB）") : null));
 
   // 下载源 + 下载按钮。
   // 这里以前只创建了按钮对象却没 append 到任何一行，页面上根本没有"下载"可点；
   // 而进度条是常驻的，所以看到的是一根不会动的空进度条。
-  const dl = h("button", "btn primary", st && st.installed ? "重新下载" : "下载模型");
+  const dl = h("button", "btn primary", st && (st.installed || st.damaged) ? "重新下载" : "下载模型");
   dl.disabled = OCR_DL.running;
   dl.onclick = async () => {
     OCR_DL.running = true;
@@ -215,7 +218,7 @@ function pageCapture() {
   oc.append(row2);
 
   const del = h("button", "btn", "删除模型");
-  del.disabled = !(st && st.installed);
+  del.disabled = !(st && (st.installed || st.damaged));
   del.onclick = async () => {
     if (!confirm("删除已下载的 PaddleOCR 模型？（随时可以重新下载）")) return;
     await inv("ocr_model_remove");
@@ -223,7 +226,7 @@ function pageCapture() {
     render();
   };
   oc.append(row("清理",
-    st && st.installed ? "只删 <exe>/ocr/ 下的三个文件，不碰配置" : "当前没有已下载的模型",
+    st && (st.installed || st.damaged) ? "只删 <exe>/ocr/ 下的三个文件和哈希清单，不碰配置" : "当前没有已下载的模型",
     del));
 
   frag.append(oc);

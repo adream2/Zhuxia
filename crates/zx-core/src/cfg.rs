@@ -8,8 +8,11 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
-/// 发布与更新的**唯一**来源。只在 GitHub 分发，所以更新检查写死在这里，
-/// 不给用户填更新源——填错一个字就永远收不到更新，还多一个需要解释的输入框。
+/// 发布与更新的**唯一**来源。只在 GitHub 分发，所以更新检查写死在这里。
+///
+/// 曾经支持"镜像前缀"以应付国内网络，但镜像在它自己那侧终止 TLS，能同时替换安装包与
+/// `SHA256SUMS.txt`，哈希校验必然通过——而结果是以管理员权限替换并运行。
+/// 已移除，见 `zx_core::update` 模块注释。要恢复加速，正确做法是给发布物加签名验签。
 pub const UPDATE_REPO: &str = "adream2/Zhuxia";
 /// 查最新版本号（`{}/releases/latest` 返回 JSON）。
 pub const UPDATE_API: &str = "https://api.github.com/repos/adream2/Zhuxia";
@@ -1174,6 +1177,12 @@ pub struct Settings {
 
     pub update_check_enabled: Option<bool>,
     pub ignored_update_version: Option<String>,
+    /// **已废弃**：曾经是"更新源镜像前缀"，为安全起见整个功能已移除。
+    ///
+    /// 留着字段只是为了读得动老配置（值被忽略、下次保存时消失）。原因见
+    /// `zx_core::update` 模块注释：镜像能同时替换安装包与哈希文件，而结果是提权执行。
+    #[serde(default, skip_serializing)]
+    pub update_mirror: Option<String>,
 
     /// 剪贴板模块（第二模块）。整段可缺省，旧配置文件照样能读。
     pub clipboard: Option<ClipboardCfg>,

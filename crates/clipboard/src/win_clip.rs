@@ -795,11 +795,74 @@ pub fn restore(snap: Snapshot) -> bool {
     }
 }
 
-/// 打开一个文件/链接（列表里的「打开」）。
-pub fn shell_open(path: &str) {
+/// 「打开」的目标判定。拆成纯函数才好测：真正调 `ShellExecuteW` 的那一步在
+/// 测试环境里不该发生。
+#[derive(Debug, PartialEq, Eq)]
+enum Launch {
+    /// 可以交给 ShellExecute 的 URL（协议已确认）。
+    Url(String),
+    /// 可以交给 ShellExecute 的本地路径（存在且是绝对路径）。
+    File(String),
+    /// 拒绝，附一句能直接给用户看的理由。
+    Refuse(&'static str),
+}
+
+/// 判定一个目标该不该 `ShellExecute`。
+///
+/// 这条链路以前是"把 `Entry::content` 原样丢给 ShellExecute"，而 `content` 可以是
+/// **导入包里的任意字符串**（`portable::unpack_entries` 对非占位内容原样保留）——
+/// 于是"导入一个包 → 双击那条记录"就能以本进程（默认管理员）的权限执行任意路径，
+/// 或者用 `file://` / `ms-settings:` / 任意注册过的自定义协议拉起别的东西
+/// （round6 P2-1）。收口按白名单来：
+///
+/// - 只认 `http` / `https` / `mailto` 三种协议；
+/// - 其它一律当本地路径，必须**绝对路径且确实存在**；
+/// - 含控制字符（`\n` 等）直接拒——多文件记录的 content 是多行拼接的，调用方必须先拆开，
+///   不能把一整块塞进来让 ShellExecute 自己猜。
+fn classify(target: &str) -> Launch {
+    let t = target.trim();
+    if t.is_empty() {
+        return Launch::Refuse("没有可打开的内容");
+    }
+    if t.chars().any(|c| (c as u32) < 0x20) {
+        return Launch::Refuse("内容里有多行/控制字符，没法当作单个目标打开");
+    }
+    let lower = t.to_ascii_lowercase();
+    for scheme in ["http://", "https://", "mailto:"] {
+        if lower.starts_with(scheme) {
+            return Launch::Url(t.to_string());
+        }
+    }
+    // 看起来像 `协议://` 或 `协议:` 的，一律拒——包括 file:// 和自定义协议。
+    // 单字母的 `C:` 是盘符，放过去当路径处理。
+    if let Some((head, _)) = lower.split_once(':') {
+        let looks_like_scheme = head.len() > 1
+            && head.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+            && head.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+        if looks_like_scheme {
+            return Launch::Refuse("只支持 http/https/mailto 链接，其它协议不打开");
+        }
+    }
+    let p = std::path::Path::new(t);
+    if !p.is_absolute() {
+        return Launch::Refuse("这不是一个绝对路径，没法打开");
+    }
+    if !p.exists() {
+        return Launch::Refuse("文件已经不在了");
+    }
+    Launch::File(t.to_string())
+}
+
+/// 打开一个文件/链接（列表里的「打开」）。失败时返回一句能直接弹给用户的话。
+pub fn shell_open(path: &str) -> Result<(), String> {
+    let target = match classify(path) {
+        Launch::Url(u) => u,
+        Launch::File(f) => f,
+        Launch::Refuse(why) => return Err(why.into()),
+    };
     let op = wide("open");
-    let file = wide(path);
-    unsafe {
+    let file = wide(&target);
+    let r = unsafe {
         ShellExecuteW(
             None,
             PCWSTR(op.as_ptr()),
@@ -807,13 +870,60 @@ pub fn shell_open(path: &str) {
             PCWSTR::null(),
             PCWSTR::null(),
             SW_SHOWNORMAL,
-        );
+        )
+    };
+    // ShellExecuteW 返回 > 32 才算成功。<= 32 是错误码（SE_ERR_ACCESSDENIED 等），
+    // 以前返回值直接丢掉，用户看到的就是"点了没反应"。
+    if r.0 as isize <= 32 {
+        return Err("系统没能打开它（可能没有关联程序，或者被权限拦住了）".into());
     }
+    // 注意别写裸 `Ok(())`：文件顶部 glob 了 `GdiPlus::*`，那里有个 `Status::Ok`，
+    // 名字被顶掉了（编译报 "expected function, found Status"）。
+    std::result::Result::Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 「打开」的目标白名单。这些字符串都可能来自**导入包**，不能直接进 ShellExecute。
+    #[test]
+    fn open_targets_are_whitelisted() {
+        // 三种允许的协议
+        assert_eq!(
+            classify("https://example.com/a?b=1"),
+            Launch::Url("https://example.com/a?b=1".into())
+        );
+        assert_eq!(classify("  HTTP://example.com  "), Launch::Url("HTTP://example.com".into()));
+        assert!(matches!(classify("mailto:a@b.c"), Launch::Url(_)));
+
+        // 其它协议一律拒：file:// 能打开本地文件，ms-settings:/自定义协议能拉起任意注册过的程序
+        for bad in [
+            r"file:///C:/Windows/System32/calc.exe",
+            "ms-settings:privacy",
+            "javascript:alert(1)",
+            "ftp://example.com/x",
+            r"res://shell32.dll/#2/#114",
+        ] {
+            assert!(matches!(classify(bad), Launch::Refuse(_)), "{bad} 不该被放行");
+        }
+
+        // 多行 = 多文件记录的 content，调用方必须先拆开（`Entry::file_paths`）
+        assert!(matches!(classify("C:\\a.txt\nC:\\b.txt"), Launch::Refuse(_)));
+        // 相对路径、不存在的路径
+        assert!(matches!(classify("calc.exe"), Launch::Refuse(_)));
+        assert!(matches!(classify(r"C:\definitely-not-here-round6.exe"), Launch::Refuse(_)));
+        assert!(matches!(classify("   "), Launch::Refuse(_)));
+
+        // 单字母的 `C:` 是盘符，不是协议；真实存在的文件要能打开
+        let dir = std::env::temp_dir().join(format!("zx-open-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let f = dir.join("a.txt");
+        std::fs::write(&f, b"x").unwrap();
+        let s = f.to_string_lossy().to_string();
+        assert_eq!(classify(&s), Launch::File(s.clone()));
+        let _ = std::fs::remove_file(&f);
+    }
 
     /// 原始格式包：自定义格式靠名字还原，标准格式靠号；两者都不能在往返里走样。
     #[test]

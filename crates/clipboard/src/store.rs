@@ -174,6 +174,9 @@ impl Store {
     fn load(&mut self) {
         let mut needs_migration = false;
         let mut loaded = false;
+        // "确实读到了历史"，与 `loaded` 的区别：旧版明文迁移那条路也算读到了。
+        // 孤儿附件清理必须以它为前提（见下面的 `gc_attachments`）。
+        let mut history_read = false;
 
         if let Ok(bytes) = std::fs::read(self.history_path()) {
             let mut plaintext = secure::unprotect(&bytes);
@@ -188,15 +191,21 @@ impl Store {
                 Some(disk) => {
                     self.apply_disk(disk);
                     loaded = true;
+                    history_read = true;
                 }
                 None => {
                     // 解不开（换了用户/机器）或结构损坏：先改名留档，绝不能被下面的
                     // 自动保存覆盖掉。
                     let backup = self.dir.join(format!("history.unreadable-{}.dat", now_ms()));
                     let _ = std::fs::rename(self.history_path(), &backup);
+                    // 附件**原地不动**：留档里的 `content` 就是 `attachments/<hash>.<ext>`
+                    // 这样的路径，图留在原地，将来把 .dat 解开还能对得上；把它们一起挪走
+                    // 或清掉，这份留档就只剩一堆指向空处的字符串了（round6 P1-2）。
                     zx_core::log::warn(format!(
-                        "剪贴板历史无法解密或已损坏，已留档到 {}",
-                        backup.display()
+                        "剪贴板历史无法解密或已损坏，已留档到 {}；\
+                         附件保留在 {}，未做清理",
+                        backup.display(),
+                        self.attach.display()
                     ));
                 }
             }
@@ -208,6 +217,7 @@ impl Store {
                 if let Ok(disk) = serde_json::from_slice::<Disk>(&bytes) {
                     self.apply_disk(disk);
                     needs_migration = true;
+                    history_read = true;
                     zx_core::log::info("检测到旧版明文历史，正在加密迁移");
                 }
             }
@@ -222,7 +232,12 @@ impl Store {
         }
 
         self.rebuild_index();
-        self.gc_attachments();
+        // **只有确实读到历史才清理孤儿附件。** 历史解不开时 `entries` 是空的，
+        // "没人引用"这个判断对每张图都成立，会把整个 `attachments/` 删光——而那些图
+        // 正是刚留档的那份 `.dat` 引用的。宁可留着孤儿，也不能删。
+        if history_read {
+            self.gc_attachments();
+        }
 
         if needs_migration {
             self.save();
@@ -281,17 +296,27 @@ impl Store {
         }
     }
 
+    /// 清理 `attachments/` 里没人引用的文件。
+    ///
+    /// 调用方必须先确认"历史真的读到了"（见 `load`）：`entries` 为空时这个方法会认为
+    /// 每一张图都是孤儿。
     fn gc_attachments(&self) {
         let Ok(rd) = std::fs::read_dir(&self.attach) else { return };
-        let referenced: Vec<String> = self
-            .entries
-            .iter()
-            .flat_map(|e| [e.content.clone(), e.html.clone().unwrap_or_default()])
-            .collect();
         for f in rd.flatten() {
+            let path = f.path();
+            let full = path.to_string_lossy().to_string();
             let name = f.file_name().to_string_lossy().to_string();
-            if !referenced.iter().any(|t| t.contains(&name)) {
-                let _ = std::fs::remove_file(f.path());
+            // 正文/原始包走**完整路径**精确比较。早先用 `file_name()` 子串匹配：任意一条
+            // 记录的正文里出现 `xxx.png` 这串字符，这个附件就永远回收不掉（round6 P2-3）。
+            // `html` 是唯一保留名字匹配的地方——富文本里引用附件的写法（`file:///` 斜杠
+            // 方向、百分号编码）不可控，宁可留一个孤儿也别把还在用的图删了。
+            let still = self.entries.iter().chain(self.session.iter()).any(|e| {
+                e.content == full
+                    || e.raw.as_deref() == Some(full.as_str())
+                    || e.html.as_deref().is_some_and(|h| h.contains(&name))
+            });
+            if !still {
+                let _ = std::fs::remove_file(&path);
             }
         }
     }
@@ -597,17 +622,38 @@ impl Store {
         }
     }
 
+    /// 这条路径是本模块自己的缓存吗？
+    ///
+    /// **删除前必须过这一关。** `Kind::File`/`Video` 条目的 `content` 是用户复制的那批
+    /// 文件的**绝对路径**（`capture.rs` 里 `files.join("\n")`），而 `Entry::is_external()`
+    /// 对它同样返回 true——那个判断的语义只是"内容在文件里、不在 data: 内联"，
+    /// 拿它决定"能不能删"就会把用户的原始文件删掉（round6 P1-1 实测复现过）。
+    ///
+    /// 本模块自己落盘的只有两种东西：图片附件与原始格式包，都在
+    /// `attachments/`（持久）或 `session/attachments/`（不保存模式）下。
+    /// 不在这两个目录里的路径，一个字节都不动。
+    fn owns_path(&self, p: &Path) -> bool {
+        p.starts_with(&self.attach) || p.starts_with(&self.session_attach)
+    }
+
     fn gc_paths(&self, files: &[String]) {
         for f in files {
-            let name = Path::new(f).file_name().map(|n| n.to_string_lossy().to_string());
-            let Some(name) = name else { continue };
-            let still = self.entries.iter().any(|e| {
-                e.content.contains(&name)
-                    || e.html.as_deref().unwrap_or("").contains(&name)
-                    || e.raw.as_deref().is_some_and(|r| r.contains(&name))
+            let p = Path::new(f);
+            // 不是我们的缓存就跳过（见 `owns_path`）。多文件记录的 content 是多行路径，
+            // `starts_with` 对它天然为假，也一并在这里被拦住。
+            if !self.owns_path(p) {
+                continue;
+            }
+            // 附件按内容哈希命名，同字节的图会被多条记录共用，所以要确认没有别人还在引用。
+            // 比较用**完整路径**：早先用 `file_name()` 子串匹配，任意一条正文里出现
+            // `xxx.png` 这串字符就会让这个附件永远回收不掉。
+            let still = self.entries.iter().chain(self.session.iter()).any(|e| {
+                e.content == *f
+                    || e.raw.as_deref() == Some(f.as_str())
+                    || e.html.as_deref().is_some_and(|h| h.contains(f.as_str()))
             });
             if !still {
-                let _ = std::fs::remove_file(f);
+                let _ = std::fs::remove_file(p);
             }
         }
     }
@@ -723,7 +769,9 @@ impl Store {
                 e.pinned_order = if e.pinned { max_order + 1 } else { 0 };
                 if e.pinned && !crate::cfg().persistent {
                     // 会话里的图片被收藏时，把文件复制进持久附件目录。
-                    if e.is_external() {
+                    // 只管图片：`Kind::File` 的 content 是用户自己的文件，收藏一条文件
+                    // 记录不该把它复制进我们的缓存目录（大小、隐私都不合适）。
+                    if e.is_external() && e.kind == Kind::Image {
                         if let Some(path) = persist_session_file(&self.attach, &e.content) {
                             e.content = path;
                         }
@@ -796,12 +844,13 @@ impl Store {
 
     pub fn delete(&mut self, id: i64) {
         self.remove_by_id(id, true);
-        let _ = self.session.iter().position(|e| e.id == id).map(|i| {
+        if let Some(i) = self.session.iter().position(|e| e.id == id) {
             let e = self.session.remove(i);
             if e.is_external() {
-                let _ = std::fs::remove_file(e.content);
+                // 走同一个收口：只有本模块目录里的缓存才会被删（见 `owns_path`）。
+                self.gc_paths(&[e.content]);
             }
-        });
+        }
         self.save();
     }
 
@@ -897,13 +946,16 @@ impl Store {
 }
 
 fn persist_session_file(attach: &Path, path: &str) -> Option<String> {
-    let bytes = std::fs::read(path).ok()?;
+    // 会话附件在盘上已经是密文，这里必须**先解回明文**——不能把密文再 protect 一次，
+    // 那样读回来只会多解一层、得到一份谁也认不出的密文（图直接坏掉）。
+    // 走 `read_attachment`：密文解密、旧版明文原样返回。
+    let plain = Store::read_attachment(path)?;
+    let bytes = plain;
     let ext = Path::new(path).extension()?.to_str()?;
     let name = format!("{:016x}.{}", rules::bytes_hash(&bytes), normalize_ext(ext)?);
     let dst = attach.join(name);
     if !dst.exists() {
         let _ = std::fs::create_dir_all(attach);
-        // 会话附件在盘上是密文，搬到持久目录也必须保持密文。
         let sealed = secure::protect(&bytes)?;
         if !write_atomic(&dst, &sealed) {
             return None;
@@ -1277,6 +1329,154 @@ mod tests {
         assert!(Store::attachment_is_protected(&path));
     }
 
+    // ---------------------------------------------------- round6 P1-1：删除只删记录
+
+    /// 用户复制一个文件 → 历史里出现一条 `Kind::File` 记录 → 删这条记录。
+    /// **磁盘上的原文件必须还在。** 这条记录里存的只是路径，我们从来没有拥有过它。
+    #[test]
+    fn deleting_a_file_entry_never_touches_the_user_file() {
+        let dir = std::env::temp_dir().join(format!("zhuxia-clip-test-userfile-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let victim = dir.join("季度报表.xlsx");
+        std::fs::write(&victim, b"very important").unwrap();
+        let victim_str = victim.to_string_lossy().to_string();
+
+        let mut st = Store::open_at(dir.join("clip"));
+        let id = st.add(entry(Kind::File, &victim_str, "explorer")).unwrap();
+        assert!(victim.exists(), "入库阶段就该只读不写");
+
+        // 1) 单条删除
+        st.delete(id);
+        assert!(victim.exists(), "删记录不能删用户的文件");
+
+        // 2) 批量删除
+        let a = st.add(entry(Kind::File, &victim_str, "explorer")).unwrap();
+        st.delete_many(&[a]);
+        assert!(victim.exists(), "批量删除同样不能删用户的文件");
+
+        // 3) 清除全部
+        st.add(entry(Kind::File, &victim_str, "explorer")).unwrap();
+        st.clear(false);
+        assert!(victim.exists(), "清空历史同样不能删用户的文件");
+
+        // 4) 超限淘汰走的是同一个 `remove_by_id(id, true)`（`enforce_limit`），
+        //    这里直接调它，避免测试去改全局配置。
+        let b = st.add(entry(Kind::File, &victim_str, "explorer")).unwrap();
+        st.remove_by_id(b, true);
+        assert!(victim.exists(), "自动淘汰同样不能删用户的文件");
+    }
+
+    /// 多文件记录的 `content` 是多行路径拼起来的，更要在闸门外。
+    #[test]
+    fn multi_file_entry_content_is_never_deleted() {
+        let dir = std::env::temp_dir().join(format!("zhuxia-clip-test-multifile-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let one = dir.join("a.txt");
+        let two = dir.join("b.txt");
+        std::fs::write(&one, b"1").unwrap();
+        std::fs::write(&two, b"2").unwrap();
+        let joined = format!("{}\n{}", one.display(), two.display());
+
+        let mut st = Store::open_at(dir.join("clip"));
+        let id = st.add(entry(Kind::File, &joined, "explorer")).unwrap();
+        st.delete(id);
+        assert!(one.exists() && two.exists(), "多文件记录也不能被当成缓存删掉");
+    }
+
+    /// 不能为了修上面的问题把**自己的**附件也留成垃圾：图片条目删掉之后，
+    /// 附件照样要被回收。两张记录共用一个附件时，删其中一条不能动文件。
+    #[test]
+    fn deleting_an_image_entry_still_reclaims_its_own_attachment() {
+        let mut st = temp_store("reclaim");
+        let bytes = b"\x89PNG\r\n\x1a\n-reclaim-me".to_vec();
+        let p = st.save_attachment(&bytes, "png").expect("附件");
+        assert!(Path::new(&p).exists());
+
+        // 两条记录指向同一个附件文件。不给它们同样的 hash，否则 `add` 会按内容去重
+        // 合并成一条（导入包里同一个附件也可能挂在两条不同 hash 的记录上）。
+        let mut a = entry(Kind::Image, &p, "Snipping");
+        a.ext = Some("png".into());
+        a.hash = 1;
+        let mut b = entry(Kind::Image, &p, "Snipping");
+        b.ext = Some("png".into());
+        b.hash = 2;
+        let a = st.add(a).unwrap();
+        let b = st.add(b).unwrap();
+        assert_ne!(a, b, "两条记录要分别存在，否则这个用例测不到引用计数");
+
+        st.delete(a);
+        assert!(Path::new(&p).exists(), "还有一条记录在引用这个附件");
+        st.delete(b);
+        assert!(!Path::new(&p).exists(), "没人引用了就该回收");
+    }
+
+    // ---------------------------------------------------- round6 P1-2：解不开时别清附件
+
+    #[test]
+    fn unreadable_history_keeps_attachments_instead_of_wiping_them() {
+        let dir = std::env::temp_dir().join(format!("zhuxia-clip-test-orphan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+
+        let attach_path = {
+            let mut st = Store::open_at(dir.clone());
+            let p = st.save_attachment(b"\x89PNG\r\n\x1a\n-orphan", "png").expect("附件");
+            let mut e = entry(Kind::Image, &p, "Snipping");
+            e.ext = Some("png".into());
+            st.add(e).unwrap();
+            p
+        };
+        assert!(Path::new(&attach_path).exists());
+
+        // 保留魔数、把后面的密文改坏：模拟换用户/换机器/文件被截断。
+        let dat = std::fs::read(dir.join("history.dat")).expect("history.dat");
+        let mut broken = dat;
+        for b in broken.iter_mut().skip(8) {
+            *b ^= 0x5A;
+        }
+        std::fs::write(dir.join("history.dat"), &broken).unwrap();
+
+        let again = Store::open_at(dir.clone());
+        assert!(again.entries.is_empty(), "解不开就是空历史");
+        assert!(
+            Path::new(&attach_path).exists(),
+            "历史解不开时一张图都不能删——留档的 .dat 里正引用着它们"
+        );
+        // 留档本身要还在，日志里指的路径才不是空的。
+        let backups: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|f| f.file_name().to_string_lossy().starts_with("history.unreadable-"))
+            .collect();
+        assert_eq!(backups.len(), 1, "坏掉的历史应改名留档");
+    }
+
+    /// 孤儿回收仍然生效（不能因为上面那条就整个关掉）。
+    #[test]
+    fn orphan_attachments_are_still_reclaimed_on_a_healthy_load() {        let dir = std::env::temp_dir().join(format!("zhuxia-clip-test-gc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+
+        let kept = {
+            let mut st = Store::open_at(dir.clone());
+            let kept = st.save_attachment(b"\x89PNG\r\n\x1a\n-kept", "png").expect("附件");
+            let mut e = entry(Kind::Image, &kept, "Snipping");
+            e.ext = Some("png".into());
+            st.add(e).unwrap();
+            kept
+        };
+        // 再造一个没人引用的孤儿（模拟上次异常退出留下的）
+        let orphan = dir.join("attachments").join("0000000000000000.png");
+        std::fs::write(&orphan, b"\x89PNG\r\n\x1a\n-orphan").unwrap();
+
+        let again = Store::open_at(dir.clone());
+        assert_eq!(again.len(), 1);
+        assert!(Path::new(&kept).exists(), "还在引用的附件不能被回收");
+        assert!(!orphan.exists(), "没人引用的孤儿该回收");
+    }
+
     #[test]
     fn legacy_plaintext_history_is_migrated_and_shredded() {
         let dir = std::env::temp_dir().join(format!(
@@ -1305,5 +1505,27 @@ mod tests {
         assert!(!dir.join("tags.json").exists(), "明文标签应被删除");
         let raw = std::fs::read(dir.join("history.dat")).unwrap();
         assert!(secure::is_protected(&raw));
+    }
+
+    /// 不保存模式下的图片被收藏时要搬进持久附件目录。会话附件在盘上**已经是密文**，
+    /// 搬家时再 protect 一次就会变成"密文的密文"——读回来解一层得到乱码，图直接坏掉。
+    #[test]
+    fn persisting_a_session_image_keeps_it_readable() {
+        let dir = std::env::temp_dir().join(format!("zhuxia-clip-test-persist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("session-attach")).unwrap();
+
+        let plain: &[u8] = b"\x89PNG\r\n\x1a\n-pin-me";
+        let src = dir.join("session-attach").join("aaaaaaaaaaaaaaaa.png");
+        std::fs::write(&src, secure::protect(plain).expect("加密")).unwrap();
+
+        let src_str = src.to_string_lossy().to_string();
+        let dst = persist_session_file(&dir.join("attach"), &src_str).expect("该搬过去");
+        assert!(secure::is_protected(&std::fs::read(&dst).unwrap()), "落盘仍是密文");
+        assert_eq!(
+            Store::read_attachment(&dst).as_deref(),
+            Some(plain),
+            "搬完必须能解密回原图，不能多套一层"
+        );
     }
 }

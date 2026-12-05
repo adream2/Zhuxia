@@ -28,8 +28,19 @@ pub fn sniff_ext(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
-/// 记录声明的扩展名：`ext` 字段 → 路径后缀 → png。
+/// 这个路径上的文件是不是一张能认出来的图片（按文件头，不看后缀）。
 ///
+/// 「打开」一条 image 记录时用来兜一道：`content` 可能来自导入包（任意字符串），
+/// 不能因为记录自称是图片就把这个路径丢给 `ShellExecute`（round6 P2-1）。
+pub fn looks_like_image(path: &str) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(path) else { return false };
+    let mut head = [0u8; 32];
+    let Ok(n) = f.read(&mut head) else { return false };
+    sniff_ext(&head[..n]).is_some()
+}
+
+/// 记录声明的扩展名：`ext` 字段 → 路径后缀 → png。
 /// 内联 `data:` 图没有真实路径，直接从 MIME 里取。
 pub fn declared_ext(e: &Entry) -> String {
     if let Some(rest) = e.content.strip_prefix("data:") {

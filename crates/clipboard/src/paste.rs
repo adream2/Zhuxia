@@ -258,6 +258,7 @@ pub fn paste_many(ids: &[i64], plain: bool, target: Option<HWND>) -> usize {
     std::thread::sleep(std::time::Duration::from_millis(45));
 
     let mut done = 0usize;
+    let mut pasted: Vec<i64> = Vec::new();
     for (i, id) in ids.iter().enumerate() {
         let Some(entry) = store::store().lock().unwrap_or_else(|p| p.into_inner()).get(*id) else {
             continue;
@@ -266,6 +267,7 @@ pub fn paste_many(ids: &[i64], plain: bool, target: Option<HWND>) -> usize {
         if i > 0 { std::thread::sleep(std::time::Duration::from_millis(70)); }
         send_paste(&cfg.paste_method);
         store::store().lock().unwrap_or_else(|p| p.into_inner()).touch(*id);
+        pasted.push(*id);
         done += 1;
         std::thread::sleep(std::time::Duration::from_millis(80));
     }
@@ -273,6 +275,17 @@ pub fn paste_many(ids: &[i64], plain: bool, target: Option<HWND>) -> usize {
         mark_pasted();
         if cfg.paste_sound {
             crate::sound::play("paste", cfg.sound_volume);
+        }
+        // 「粘贴后删除」对连贴同样生效——设置项上写的是"粘贴后删除原记录"，
+        // 单条生效、连贴不生效只会让人以为开关坏了。等全部贴完再删，否则后面几条
+        // 就取不到内容了。
+        if cfg.delete_after_paste {
+            let mut s = store::store().lock().unwrap_or_else(|p| p.into_inner());
+            for id in pasted {
+                s.delete(id);
+            }
+            drop(s);
+            crate::panel::refresh();
         }
     }
     done

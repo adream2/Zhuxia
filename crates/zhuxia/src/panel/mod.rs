@@ -20,6 +20,7 @@ mod capture;
 mod clipboard;
 mod gesture;
 mod tip;
+mod update;
 
 const WINDOW: &str = "settings";
 
@@ -149,6 +150,9 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             state::get_state, state::patch, state::set_autostart, state::open_logs,
             state::open_url, state::quit_app,
+            // 软件更新：检查 / 下载 / 安装都立即返回，前端轮询 update_state
+            update::update_state, update::update_check, update::update_download,
+            update::update_install, update::update_open_dir,
             traffic::net_state, traffic::set_firewall, traffic::reset_net_stats,
             clipboard::clipboard_patch, clipboard::clipboard_state, clipboard::clipboard_clear, clipboard::clipboard_open_dir,
             capture::capture_patch, capture::capture_open_dir, capture::ocr_ai_probe, capture::capture_ai_key,

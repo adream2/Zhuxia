@@ -139,6 +139,8 @@ fn main() {
                 .expect("起不了目标进程");
             std::thread::sleep(std::time::Duration::from_millis(1200));
 
+            // 退出前一律 kill + wait：只 kill 不 wait 会留僵尸进程，
+            // clippy 的 `zombie_processes`（`--all-targets -D warnings` 会用上）也会拦。
             let (frame, edit) = unsafe {
                 let cls: Vec<u16> = "ZXCaretTarget\0".encode_utf16().collect();
                 let f = FindWindowW(windows::core::PCWSTR(cls.as_ptr()), windows::core::PCWSTR::null())
@@ -146,6 +148,7 @@ fn main() {
                 if f.is_invalid() {
                     println!("目标进程没起来");
                     let _ = target_proc.kill();
+                    let _ = target_proc.wait();
                     return;
                 }
                 (f, find_edit_child(f, 0))
@@ -153,6 +156,7 @@ fn main() {
             if edit.is_invalid() {
                 println!("目标输入框没找到");
                 let _ = target_proc.kill();
+                let _ = target_proc.wait();
                 return;
             }
             println!("目标进程就绪 frame={:?} edit={:?}", frame.0, edit.0);
@@ -344,6 +348,7 @@ fn main() {
             println!("{}", if got.contains(&marker) { "PASS：点条目粘出来了" } else { "FAIL：没有粘出来" });
             // 收拾现场：关掉目标进程，把探针造的那条删掉，别留在探针自己的历史里。
             let _ = target_proc.kill();
+            let _ = target_proc.wait();
             if let Some(id) = seeded {
                 let mut s = clipboard::store::store().lock().unwrap_or_else(|p| p.into_inner());
                 s.delete(id);

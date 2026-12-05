@@ -156,7 +156,7 @@ fn open_hosts() -> Result<(), String> {
         return Err(format!("找不到 hosts 文件：{path}"));
     }
     if zx_core::win::is_admin() {
-        return std::process::Command::new("notepad.exe")
+        return std::process::Command::new(zx_core::win::system32("notepad.exe"))
             .arg(&path)
             .spawn()
             .map(|_| ())

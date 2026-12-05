@@ -25,7 +25,6 @@ import json
 import os
 import re
 import shutil
-import struct
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -279,69 +278,6 @@ def render_features() -> str:
     return "".join(out)
 
 
-def png_size(path: Path) -> tuple[int, int]:
-    """读 PNG 的 IHDR，给 img 补上真实宽高，避免加载时抖动。"""
-    head = path.read_bytes()[:24]
-    return struct.unpack(">II", head[16:24])
-
-
-def shot_files() -> list[str]:
-    """实际存在、会被渲染进页面的截图（按 content.SHOTS 的顺序）。"""
-    return [k for k, _, _ in content.SHOTS if (SITE / "shots" / f"{k}.png").is_file()]
-
-
-def hero_pick() -> tuple[str, str]:
-    """首屏用哪张：按 HERO_SHOTS 的顺序取第一张存在的。
-
-    这样"先拍出一张能用的"就能立刻换掉首屏，不必等整套配图凑齐。
-    """
-    for key, alt in content.HERO_SHOTS:
-        if (SITE / "shots" / f"{key}.png").is_file():
-            return key, alt
-    raise SystemExit(
-        "首屏截图缺失：site/shots/ 下至少要有 "
-        + " 或 ".join(f"{k}.png" for k, _ in content.HERO_SHOTS)
-    )
-
-
-def render_shots() -> str:
-    out = []
-    for key, title, desc in content.SHOTS:
-        path = SITE / "shots" / f"{key}.png"
-        if not path.is_file():
-            # 缺图不拦构建：截图是手工素材，需求先进清单，拍到哪张上哪张
-            print(f"  · 截图缺失，跳过：shots/{key}.png（{title}）")
-            continue
-        w, h = png_size(path)
-        # 任务栏条带只有 176×56，套一个浅色底衬托，不然在深色卡片里只剩一条细线
-        if key == "taskbar":
-            inner = (
-                f'<div class="tkbar"><img src="shots/{key}.png" alt="{esc(title)}：{esc(desc)}" '
-                f'width="{w}" height="{h}" loading="lazy" decoding="async"></div>'
-            )
-        else:
-            inner = (
-                f'<a href="shots/{key}.png" target="_blank" rel="noopener">'
-                f'<img src="shots/{key}.png" alt="{esc(title)}：{esc(desc)}" '
-                f'width="{w}" height="{h}" loading="lazy" decoding="async"></a>'
-            )
-        out.append(
-            f'<figure class="shot">{inner}'
-            f"<figcaption><strong>{esc(title)}</strong><span>{esc(desc)}</span></figcaption></figure>"
-        )
-    return "".join(out)
-
-
-def render_hero() -> str:
-    """首屏就放一张真机截图，不再叠装饰条——叠上去会盖住窗口内容。"""
-    key, alt = hero_pick()
-    w, h = png_size(SITE / "shots" / f"{key}.png")
-    return (
-        f'<div class="hero-art"><img class="win" src="shots/{key}.png" '
-        f'alt="{esc(alt)}界面截图" width="{w}" height="{h}"></div>'
-    )
-
-
 def render_highlights() -> str:
     return "".join(
         f'<div class="hl"><h3>{esc(t)}</h3><p>{esc(d)}</p></div>' for t, d in content.HIGHLIGHTS
@@ -487,7 +423,6 @@ def render_jsonld(version: str, site: str, slug: str, rel: list[dict]) -> str:
         "url": site,
         "downloadUrl": download_url(target, slug),
         "installUrl": f"{repo}/releases",
-        "screenshot": f"{site}shots/{hero_pick()[0]}.png",
         "image": f"{site}assets/og.png",
         "featureList": [f[1] for f in content.FEATURES],
         "offers": {
@@ -713,11 +648,7 @@ def main() -> int:
                 pass
     (out / "assets").mkdir(parents=True, exist_ok=True)
 
-    # 视觉素材：界面截图是真机截的（site/shots/），这里只生成分享图
-    shots_dir = out / "shots"
-    shots_dir.mkdir(parents=True, exist_ok=True)
-    for png in (SITE / "shots").glob("*.png"):
-        shutil.copyfile(png, shots_dir / png.name)
+    # 界面全部由 HTML/CSS 复刻（site/replica.css），产物里不再带截图
 
     # 打赏二维码：不是脚本生成的图，原样搬过去（文件名统一小写，Linux CI 区分大小写）
     pay_dir = out / "pay"
@@ -727,6 +658,7 @@ def main() -> int:
     art.og_image(ICONS / "png" / "zhuxia-1024.png", out / "assets" / "og.png")
     copy_icons(out)
     shutil.copyfile(SITE / "style.css", out / "style.css")
+    shutil.copyfile(SITE / "replica.css", out / "replica.css")
 
     # 站点级文件：SEO / GEO
     write_robots(out, site)
@@ -749,8 +681,6 @@ def main() -> int:
         "CHANNEL_CLASS": "stable" if channel == "正式版" else "",
         "STATS": render_stats(),
         "FEATURES": render_features(),
-        "HERO": render_hero(),
-        "SHOTS": render_shots(),
         "HIGHLIGHTS": render_highlights(),
         "FAQ": render_faq(),
         "DOWNLOADS": render_downloads(releases, slug, version),
@@ -785,6 +715,7 @@ def main() -> int:
 REQUIRED = [
     "index.html",
     "style.css",
+    "replica.css",
     "favicon.ico",
     "site.webmanifest",
     "robots.txt",
@@ -806,10 +737,7 @@ def verify(out: Path, site: str = "") -> None:
     domain = custom_domain(site)
     # 只校验真正会被渲染的截图：清单里那些还没拍的不算缺件，
     # 但首屏那张必须有（否则页面顶部是空的）。
-    need = REQUIRED + [f"shots/{k}.png" for k in shot_files()]
-    hero_file = f"shots/{hero_pick()[0]}.png"
-    if hero_file not in need:
-        need.append(hero_file)
+    need = list(REQUIRED)
     if domain:
         need.append("CNAME")
     missing = [f for f in need if not (out / f).is_file()]

@@ -155,6 +155,9 @@ pub(crate) fn ocr_model_state() -> Value {
     let st = capture::ocr_model::status();
     json!({
         "installed": st.installed,
+        // 文件在、大小对、哈希对不上：模型坏了，和"没装过"是两回事，
+        // 界面得能分别提示"去下载"和"重新下载"。
+        "damaged": st.damaged,
         "bytes": st.bytes,
         "dir": st.dir.to_string_lossy(),
         "det": st.det,

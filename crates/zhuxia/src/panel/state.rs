@@ -80,8 +80,11 @@ pub(crate) fn state_json() -> Value {
             "interval": cfg.sample_interval_ms(),
             "autoStart": taskmon::autostart::is_enabled(),
             "updateCheck": cfg.update_check(),
-            // 更新源不可配：只在 GitHub 分发，检查地址写死在 zx_core::cfg::UPDATE_API
+            // 更新源只有一个（GitHub 官方发布），没有可配项：镜像功能已因安全原因移除
             "updateRepo": zx_core::cfg::UPDATE_REPO,
+            // 程序目录当前用户可写 = 同用户任何进程都能换掉 exe / settings.yaml，
+            // 而这个进程是管理员。界面要如实提示，别让用户以为"解压即用"没有代价。
+            "runDirWritable": zx_core::win::run_dir_untrusted(),
             "theme": theme,
             "compact": cfg.compact(),
             "separators": cfg.separators(),

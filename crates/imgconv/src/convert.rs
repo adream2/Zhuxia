@@ -147,6 +147,14 @@ fn plan_output(source: &Path, target: Target, opts: &Options) -> Result<PathBuf,
         }
         None => source.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from(".")),
     };
+    // 提权闸门：任务可能来自管道（投递方是同用户的任意进程），而本进程是管理员。
+    // 不判断的话，管理员会被指使往 System32 / Program Files 写文件。
+    if zx_core::win::is_protected_dir(&dir) {
+        return Err(ConvertError::WriteFailed(format!(
+            "拒绝写入系统目录：{}（请换个输出目录）",
+            dir.display()
+        )));
+    }
     let stem = source
         .file_stem()
         .and_then(|s| s.to_str())
@@ -154,6 +162,17 @@ fn plan_output(source: &Path, target: Target, opts: &Options) -> Result<PathBuf,
 
     let candidate = dir.join(format!("{stem}.{}", target.ext()));
     if opts.overwrite {
+        // 防御性判断（实测走不到）：`convert()` 开头已经用 `same_format` 拒了同格式，
+        // 而 `candidate == source` 只在目标格式等于源格式时成立。留着是因为 `plan_output`
+        // 是个独立的纯函数，将来别处复用它不该假设"调用方查过格式"。真走到这里说明
+        // 有人绕过了格式检查，那时宁可报错也不要悄悄把原图重编码覆盖掉。
+        if candidate == source {
+            return Err(ConvertError::WriteFailed(format!(
+                "源文件已经是 {} 格式，原地覆盖只会把它重新编码一遍并丢掉原图；\
+                 请换一种输出格式，或指定一个输出目录",
+                target.ext()
+            )));
+        }
         return Ok(candidate);
     }
     if !candidate.exists() && candidate != source {

@@ -98,6 +98,13 @@ pub fn write_set(source: &Path, set: &IconSet, opts: &Options) -> Result<Outcome
         }
         None => source.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from(".")),
     };
+    // 同 imgconv：任务来自管道时，别让管理员进程被指使往系统目录写文件
+    if zx_core::win::is_protected_dir(&dir) {
+        return Err(IconError::WriteFailed(format!(
+            "拒绝写入系统目录：{}（请换个输出目录）",
+            dir.display()
+        )));
+    }
     let stem = source
         .file_stem()
         .and_then(|s| s.to_str())

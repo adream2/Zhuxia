@@ -98,7 +98,9 @@ impl Srum {
             last_version: 0, last_time: None, available: false,
         };
         unsafe {
-            let Ok(lib) = libloading::Library::new("srumapi.dll") else { return s };
+            // 全路径加载：裸名会先搜 exe 目录（便携版通常用户可写），彻底绕开预置劫持
+            let dll = zx_core::win::system32("srumapi.dll");
+            let Ok(lib) = libloading::Library::new(&dll) else { return s };
             let register: libloading::Symbol<RegisterFn> = match lib.get(b"SruRegisterRealTimeStats\0") {
                 Ok(f) => f, Err(_) => return s,
             };

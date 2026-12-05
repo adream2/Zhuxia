@@ -156,5 +156,5 @@ pub fn is_own_window(hwnd: HWND) -> bool {
 pub fn reveal(path: &str) {
     // 直接交给 explorer，不经过 cmd，避免路径里的 & / ^ 被 shell 解释。
     let arg = format!("/select,\"{path}\"");
-    let _ = std::process::Command::new("explorer.exe").arg(arg).spawn();
+    let _ = std::process::Command::new(zx_core::win::system_dir_exe("explorer.exe")).arg(arg).spawn();
 }

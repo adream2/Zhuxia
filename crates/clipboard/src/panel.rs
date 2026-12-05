@@ -1475,7 +1475,17 @@ impl Panel {
             Kind::Image => {
                 // 外部图片直接打开；本模块的附件是密文，先解密到临时目录。
                 if !store::Store::attachment_is_protected(&e.content) {
-                    win_clip::shell_open(&e.content);
+                    // 以前这里是 `shell_open(&e.content)` 直开。`content` 可以来自导入包
+                    // （`portable::unpack_entries` 对非占位内容原样保留），于是"一条自称
+                    // 图片的记录"就能拉起任意路径（round6 P2-1）。多一道：外部明文图
+                    // 必须按文件头确认真的是图片，才交给系统。
+                    if !crate::save::looks_like_image(&e.content) {
+                        toast("这条记录指向的不是图片文件，已拒绝打开");
+                        return;
+                    }
+                    if let Err(why) = win_clip::shell_open(&e.content) {
+                        toast(&why);
+                    }
                     return;
                 }
                 let Some(bytes) = store::Store::read_attachment(&e.content) else {
@@ -1486,15 +1496,26 @@ impl Panel {
                 let ext = e.ext.as_deref().unwrap_or("png");
                 let path = dir.join(format!("{}.{ext}", e.id));
                 if std::fs::write(&path, bytes).is_ok() {
-                    win_clip::shell_open(&path.to_string_lossy());
+                    if let Err(why) = win_clip::shell_open(&path.to_string_lossy()) {
+                        toast(&why);
+                    } else {
+                        shred_later(path);
+                    }
                 }
             }
             Kind::File | Kind::Video => {
                 for p in e.file_paths() {
-                    win_clip::shell_open(&p);
+                    if let Err(why) = win_clip::shell_open(&p) {
+                        toast(&why);
+                        break;
+                    }
                 }
             }
-            Kind::Url => win_clip::shell_open(&e.content),
+            Kind::Url => {
+                if let Err(why) = win_clip::shell_open(&e.content) {
+                    toast(&why);
+                }
+            }
             _ => self.open_temp_copy(e),
         }
     }
@@ -1504,7 +1525,11 @@ impl Panel {
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join(format!("{}.txt", e.id));
         if std::fs::write(&path, &e.content).is_ok() {
-            win_clip::shell_open(&path.to_string_lossy());
+            if let Err(why) = win_clip::shell_open(&path.to_string_lossy()) {
+                toast(&why);
+            } else {
+                shred_later(path);
+            }
         }
     }
 
@@ -1625,13 +1650,24 @@ impl Panel {
             self.toast("只有文本可以外部编辑");
             return;
         }
+        // 密钥不往明文文件里放。外部编辑的用途是"改长文本"，密码/令牌不适用；
+        // 而落盘的是明文，等于把 DPAPI 那层绕过去了（round6 P2-2）。
+        if e.secret {
+            self.toast("密钥类记录不支持外部编辑（会以明文落盘）");
+            return;
+        }
         let dir = zx_core::cfg::clipboard_dir().join("edit");
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join(format!("{}.txt", e.id));
         if std::fs::write(&path, &e.content).is_err() {
             return;
         }
-        win_clip::shell_open(&path.to_string_lossy());
+        if let Err(why) = win_clip::shell_open(&path.to_string_lossy()) {
+            // 编辑器没起来就别把明文留在盘上。
+            let _ = std::fs::remove_file(&path);
+            self.toast(&why);
+            return;
+        }
         let id = e.id;
         let original = e.content.clone();
         let hwnd_raw = self.hwnd.0 as isize;
@@ -1654,6 +1690,9 @@ impl Panel {
                     }
                 }
             }
+            // 不管有没有写回，明文副本都要擦掉。以前这里跑满 900 秒就退出，
+            // 文件留在 `clipboard/edit/` 里等下次启动才清（round6 P2-2）。
+            crate::secure::shred(&path);
         });
         self.toast("已用默认编辑器打开，存盘后自动写回");
     }
@@ -1825,6 +1864,18 @@ pub fn target_window() -> Option<HWND> {
     } else {
         Some(HWND(t as *mut core::ffi::c_void))
     }
+}
+
+/// 交给外部程序打开之后，过一会儿把明文临时文件擦掉。
+///
+/// 不能立刻删：有的看图/编辑器是边显示边读文件，删早了窗口里就是空白或一片红叉。
+/// 60 秒足够任何程序把内容读进内存，也不至于让明文在盘上留到下次启动
+/// （`clipboard/open`、`clipboard/edit` 以前只在 `Store::open_at` 里清，round6 P2-2）。
+fn shred_later(path: std::path::PathBuf) {
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(60));
+        crate::secure::shred(&path);
+    });
 }
 
 pub fn toast(msg: &str) {

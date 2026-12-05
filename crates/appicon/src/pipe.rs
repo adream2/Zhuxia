@@ -35,7 +35,7 @@ pub fn send(jobs: &[(Mode, PathBuf)]) -> bool {
 }
 
 /// 服务端：常驻进程里跑一条线程，收到任务就交给 `on_job`。
-pub fn serve(on_job: impl Fn(Mode, PathBuf) + Send + 'static) {
+pub fn serve(on_job: impl Fn(Mode, PathBuf) + Send + Sync + 'static) {
     pipe::serve(PIPE_NAME, "zx-appicon-pipe", move |c: Conv| on_job(c.0, c.1));
 }
 

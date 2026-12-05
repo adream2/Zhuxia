@@ -108,6 +108,7 @@ pub fn request_limited(
             let _ = WinHttpCloseHandle(session);
             return Err(format!("WinHttpOpenRequest 失败（{}）", last_error()));
         }
+        pin_redirect_policy(req);
 
         let mut header_block: Vec<u16> = Vec::new();
         for (k, v) in headers {
@@ -128,8 +129,13 @@ pub fn request_limited(
             0,
         );
 
-        let mut out = Err(format!("发送请求失败（{}）", last_error()));
-        if sent.is_ok() && WinHttpReceiveResponse(req, std::ptr::null_mut()).is_ok() {
+        // 错误信息必须在**失败之后**才取：`last_error()` 读的是线程的即时错误码，
+        // 在调用前求值只会得到 0（"系统未给出错误码"），把真实原因藏起来。
+        let out = if sent.is_err() {
+            Err(format!("发送请求失败（{}）", last_error()))
+        } else if WinHttpReceiveResponse(req, std::ptr::null_mut()).is_err() {
+            Err(format!("接收响应失败（{}）", last_error()))
+        } else {
             let status = status_code(req).unwrap_or(0);
             // 按 Content-Length 预分配：8MB 的响应走 `extend_from_slice` 会重分配 ~9 次
             let expect = header_text(req, "content-length")
@@ -152,7 +158,7 @@ pub fn request_limited(
                     break;
                 }
             }
-            out = if too_big {
+            if too_big {
                 // 以前这里是静默 break：调用方拿到 200 + 半截 body，报错变成
                 // "响应不是 JSON"，真实原因（超过上限）被彻底掩盖
                 Err(format!("响应超过 {} MB 上限", max_body / 1024 / 1024))
@@ -163,8 +169,8 @@ pub fn request_limited(
                     rate_remaining: header_num(req, "x-ratelimit-remaining"),
                     rate_reset: header_num(req, "x-ratelimit-reset").map(u64::from),
                 })
-            };
-        }
+            }
+        };
 
         let _ = WinHttpCloseHandle(req);
         let _ = WinHttpCloseHandle(connect);
@@ -173,8 +179,168 @@ pub fn request_limited(
     }
 }
 
-fn status_code(req: *mut core::ffi::c_void) -> Option<u16> {
+/// 流式 GET 到文件，边收边回调进度。
+///
+/// 为什么单独一份而不是复用 `request_limited`：更新包 10–20 MB，整个读进内存再落盘
+/// 既浪费峰值内存，也没法在中途告诉用户"下载到哪了"——而后者正是这次要补的体验。
+///
+/// 语义：
+/// - 只接受 2xx（GitHub asset 会 302 到 objects.githubusercontent.com，WinHTTP 默认跟随）；
+/// - 先写 `<目标>.part`，成功后再改名，**半截文件不会伪装成可用安装包**；
+/// - `on_progress(已收字节, 总字节)`，总字节来自 Content-Length，未知时为 `None`；
+/// - 超过 `max_bytes` 直接失败（不是截断），避免对端吐无限数据把磁盘写满。
+pub fn download_to_file(
+    url: &str,
+    headers: &[(&str, &str)],
+    proxy: &str,
+    timeout_ms: u32,
+    max_bytes: u64,
+    dest: &std::path::Path,
+    on_progress: &mut dyn FnMut(u64, Option<u64>),
+) -> Result<u64, String> {
+    let (secure, host, port, path) = split_url(url)?;
+    let proxy = proxy.trim();
+    if proxy.starts_with("socks") {
+        return Err("WinHTTP 不支持 SOCKS 代理；请填 HTTP 代理地址（例如 http://127.0.0.1:7890）".into());
+    }
+    let part = dest.with_extension("part");
+    let _ = std::fs::remove_file(&part);
+
+    let mut file = std::fs::File::create(&part).map_err(|e| format!("创建临时文件失败：{e}"))?;
+
+    let out = unsafe {
+        let agent = crate::win::wide("Zhuxia/0.1");
+        let (access, proxy_w) = if proxy.is_empty() {
+            (WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, None)
+        } else {
+            let p = proxy.trim_start_matches("http://").trim_start_matches("https://");
+            (WINHTTP_ACCESS_TYPE_NAMED_PROXY, Some(crate::win::wide(p)))
+        };
+        let session = WinHttpOpen(
+            PCWSTR(agent.as_ptr()),
+            access,
+            proxy_w.as_ref().map_or(PCWSTR::null(), |w| PCWSTR(w.as_ptr())),
+            PCWSTR::null(),
+            0,
+        );
+        if session.is_null() {
+            return Err(format!("WinHttpOpen 失败（{}）", last_error()));
+        }
+        // 连接/发送给 20 秒；接收给调用方的时间（大文件在慢速链路上每块都可能 10s+）
+        let _ = WinHttpSetTimeouts(session, 20_000, 20_000, timeout_ms as i32, timeout_ms as i32);
+
+        let host_w = crate::win::wide(&host);
+        let connect = WinHttpConnect(session, PCWSTR(host_w.as_ptr()), port, 0);
+        if connect.is_null() {
+            let _ = WinHttpCloseHandle(session);
+            return Err(format!("连接 {host} 失败（{}）", last_error()));
+        }
+        let verb = crate::win::wide("GET");
+        let path_w = crate::win::wide(&path);
+        let flags = if secure { WINHTTP_FLAG_SECURE } else { WINHTTP_OPEN_REQUEST_FLAGS(0) };
+        let req = WinHttpOpenRequest(
+            connect, PCWSTR(verb.as_ptr()), PCWSTR(path_w.as_ptr()),
+            PCWSTR::null(), PCWSTR::null(), std::ptr::null(), flags,
+        );
+        if req.is_null() {
+            let _ = WinHttpCloseHandle(connect);
+            let _ = WinHttpCloseHandle(session);
+            return Err(format!("WinHttpOpenRequest 失败（{}）", last_error()));
+        }
+        pin_redirect_policy(req);
+        let mut header_block: Vec<u16> = Vec::new();
+        for (k, v) in headers {
+            header_block.extend(format!("{k}: {v}").encode_utf16());
+            header_block.extend([13u16, 10u16]);
+        }
+        header_block.extend([13u16, 10u16]);
+
+        // 同 request_limited：错误码要在失败之后取，否则永远是 0
+        let result: Result<u64, String> = if WinHttpSendRequest(req, Some(header_block.as_slice()), None, 0, 0, 0).is_err() {
+            Err(format!("发送请求失败（{}）", last_error()))
+        } else if WinHttpReceiveResponse(req, std::ptr::null_mut()).is_err() {
+            Err(format!("接收响应失败（{}）", last_error()))
+        } else {
+            let status = status_code(req).unwrap_or(0);
+            if !(200..300).contains(&status) {
+                Err(format!("HTTP {status}"))
+            } else {
+                let total = header_text(req, "content-length")
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .filter(|n| *n > 0);
+                let mut got: u64 = 0;
+                let mut io_err: Option<String> = None;
+                loop {
+                    let mut buf = [0u8; 64 * 1024];
+                    let mut n = 0u32;
+                    if WinHttpReadData(req, buf.as_mut_ptr() as *mut _, buf.len() as u32, &mut n).is_err() {
+                        io_err = Some(format!("读取响应失败（{}）", last_error()));
+                        break;
+                    }
+                    if n == 0 { break; }
+                    let chunk = &buf[..n as usize];
+                    if let Err(e) = std::io::Write::write_all(&mut file, chunk) {
+                        io_err = Some(format!("写入文件失败：{e}"));
+                        break;
+                    }
+                    got += u64::from(n);
+                    on_progress(got, total);
+                    if got > max_bytes {
+                        io_err = Some(format!("安装包超过 {} MB 上限", max_bytes / 1024 / 1024));
+                        break;
+                    }
+                    // 拖动进度条时别把 UI 线程饿着：每块之间让一下（16ms 的粒度太粗，这里用 yield）
+                    std::thread::yield_now();
+                }
+                match io_err {
+                    Some(e) => Err(e),
+                    None => Ok(got),
+                }
+            }
+        };
+        let _ = WinHttpCloseHandle(req);
+        let _ = WinHttpCloseHandle(connect);
+        let _ = WinHttpCloseHandle(session);
+        result
+    };
+
+    match out {
+        Ok(n) => {
+            if let Err(e) = std::io::Write::flush(&mut file) {
+                let _ = std::fs::remove_file(&part);
+                return Err(format!("落盘失败：{e}"));
+            }
+            drop(file);
+            if let Err(e) = std::fs::rename(&part, dest) {
+                let _ = std::fs::remove_file(&part);
+                return Err(format!("重命名临时文件失败：{e}"));
+            }
+            Ok(n)
+        }
+        Err(e) => {
+            // 失败一定清掉半截文件：否则下次「继续下载」会把它当成完整包去校验，
+            // 报出来的是"哈希不匹配"，真实原因（网络断了）被盖掉。
+            drop(file);
+            let _ = std::fs::remove_file(&part);
+            Err(e)
+        }
+    }
+}
+
+/// 钉死重定向策略：允许跟随（GitHub asset 会 302 到 objects.githubusercontent.com），
+/// 但**禁止 https → http 降级**。
+///
+/// 不显式设置就依赖 WinHTTP 的默认值——默认值在各 Windows 版本上并不一致，而这条链路
+/// 下载的是会被提权执行的东西，不能把安全属性寄托在"系统的默认行为"上。
+fn pin_redirect_policy(req: *mut core::ffi::c_void) {
+    let policy: u32 = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
+    let bytes = policy.to_ne_bytes();
     unsafe {
+        let _ = WinHttpSetOption(Some(req as *const _), WINHTTP_OPTION_REDIRECT_POLICY, Some(&bytes));
+    }
+}
+
+fn status_code(req: *mut core::ffi::c_void) -> Option<u16> {    unsafe {
         let mut code = 0u32;
         let mut len = std::mem::size_of::<u32>() as u32;
         WinHttpQueryHeaders(

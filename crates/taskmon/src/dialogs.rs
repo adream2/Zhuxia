@@ -225,8 +225,13 @@ pub fn guide_win_v() -> bool {
 }
 
 /// 更新提醒：返回 0 = 立即更新，1 = 稍后，2 = 不再提醒。
-pub fn update(version: &str) -> usize {
-    card("发现新版本",
-        &[&format!("最新版本：{version}"), "是否打开下载页面？"],
-        &["不再提醒", "稍后", "立即更新"])
+pub fn update(version: &str, current: &str, source_note: &str) -> usize {
+    card(
+        &format!("发现新版本 v{version}"),
+        &[
+            &format!("当前 v{current} · {source_note}"),
+            "下载、校验与安装都在「设置 → 通用」；进度与失败原因会实时显示。",
+        ],
+        &["不再提醒", "稍后", "查看详情"],
+    )
 }

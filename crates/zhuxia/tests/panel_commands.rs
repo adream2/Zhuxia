@@ -41,7 +41,8 @@ fn registered_commands(src: &str) -> BTreeSet<String> {
     let end = body.find(']').expect("generate_handler! 没闭合");
     body[..end]
         .split([',', '\n'])
-        .map(|s| s.trim())
+        // 列表里允许写注释（说明分组），注释不是命令名
+        .map(|s| s.split("//").next().unwrap_or("").trim())
         .filter(|s| !s.is_empty() && !s.starts_with("generate_handler"))
         .map(|s| s.rsplit("::").next().unwrap_or(s).to_string())
         .collect()

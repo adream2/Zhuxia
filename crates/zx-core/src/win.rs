@@ -11,6 +11,105 @@ use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 pub fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() }
 
+/// `%SystemRoot%`（通常 `C:\Windows`，但别假设）。
+pub fn system_root() -> String {
+    std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string())
+}
+
+/// 系统目录下某个可执行文件的全路径。
+///
+/// 为什么不用裸名：`CreateProcess` 与 `LoadLibrary` 的搜索顺序**第一位是 exe 所在目录**，
+/// 而便携版通常解压在用户可写的目录（下载/桌面）。裸名调用等于把"以谁的身份执行哪个文件"
+/// 交给了一个普通用户能放东西的目录。系统组件一律用全路径。
+pub fn system32(name: &str) -> String {
+    format!(r"{}\System32\{name}", system_root())
+}
+
+/// 系统目录根下的可执行文件（`explorer.exe` 这类不在 System32 里的）。
+pub fn system_dir_exe(name: &str) -> String {
+    format!(r"{}\{name}", system_root())
+}
+
+/// 把所有"裸名 DLL 搜索"从本进程里关掉：只从 System32 找。
+///
+/// 默认搜索顺序是 exe 目录 → System32 → Windows → 当前目录 → PATH。第一步就落在
+/// 用户可写目录上，等于给 `uxtheme.dll` 这种裸名加载留了一个预置劫持点。本程序是提权的，
+/// 这个点不能留。**必须在 main 最开头调用**（任何窗口/线程/DLL 加载之前）。
+///
+/// 代价：不再从 exe 目录加载任何 DLL。本项目没有依赖这一点（`target/debug` 下本来就没有
+/// DLL，WebView2 的 loader 是静态链接的），调之前若将来要加同目录 DLL 得显式全路径加载。
+pub fn harden_dll_search() {
+    use windows::Win32::System::LibraryLoader::{SetDefaultDllDirectories, LOAD_LIBRARY_SEARCH_SYSTEM32};
+    unsafe {
+        let _ = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+    }
+}
+
+/// 当前用户是否能在 `dir` 里创建文件。
+///
+/// 用"真写一个探针文件"判断而不是解析 ACL：ACL 里有继承、拒绝项、所有者覆盖等一堆特例，
+/// 读 ACL 容易得出与内核不一致的结论；写一次是唯一可靠的问法。探针立刻删掉。
+pub fn dir_writable(dir: &std::path::Path) -> bool {
+    let probe = dir.join(format!(".zx-probe-{}.tmp", std::process::id()));
+    let ok = std::fs::OpenOptions::new().write(true).create_new(true).open(&probe).is_ok();
+    if ok { let _ = std::fs::remove_file(&probe); }
+    ok
+}
+
+/// exe 所在目录是否**当前用户可写**（便携版解压在下载/桌面时成立）。
+///
+/// 这不是"配置项"，是安全判据：程序默认以管理员运行，而这个目录里的 exe、文件、
+/// `settings.yaml` 会被重建/重读。目录可写 = 同用户的任何进程都能换掉它们。
+///
+/// 结果缓存一次：设置面板每次刷新状态都会问，而目录权限在一次运行里不会变
+/// （写探针虽然快，但没必要每帧建删一个文件）。
+pub fn run_dir_untrusted() -> bool {
+    static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| {
+        let Ok(exe) = std::env::current_exe() else { return false };
+        let Some(dir) = exe.parent() else { return false };
+        dir_writable(dir)
+    })
+}
+
+/// 归一路径：小写、去掉 `\\?\` 前缀、去掉尾部反斜杠。只用于比较，不用于 IO。
+fn normalize(p: &str) -> String {
+    let s = p.trim();
+    let s = s.strip_prefix(r"\\?\").unwrap_or(s);
+    let s = s.trim_end_matches('\\');
+    // `C:` 这种裸盘符补回 `C:\`（trim 会把根目录的反斜杠吃掉）
+    let s = if s.len() == 2 && s.ends_with(':') { return format!("{s}\\") } else { s };
+    s.to_lowercase()
+}
+
+/// 这个目录是不是"普通用户写不了"的位置（系统目录 / Program Files / 盘符根）。
+///
+/// 用来挡住一条提权路径：转换任务由**管理员**进程执行，而任务里的路径来自管道。
+/// 不做判断的话，任何同用户进程都能让管理员把文件写进 `System32`（配合 junction
+/// 还能把源文件目录指到任何地方）。这里先用 `canonicalize` 解掉 junction/软链接，
+/// 再比前缀——所以"建一个指向 System32 的 junction"这条路也走不通。
+///
+/// 注意：这是一道**行为闸门**，不是权限校验。用户自己就能写的目录（桌面/文档/
+/// `C:\ProgramData` 下层）一律放行，因为挡在那里没有安全收益，只会误伤。
+pub fn is_protected_dir(dir: &std::path::Path) -> bool {
+    let real = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let d = normalize(&real.to_string_lossy());
+    // 盘符根（`c:\`）本身就别落文件
+    if d.len() <= 3 && d.ends_with(":\\") {
+        return true;
+    }
+    let mut roots: Vec<String> = Vec::new();
+    for key in ["SystemRoot", "ProgramFiles", "ProgramFiles(x86)"] {
+        if let Ok(v) = std::env::var(key) {
+            if !v.trim().is_empty() {
+                roots.push(normalize(&v));
+            }
+        }
+    }
+    roots.iter().any(|r| d == *r || d.starts_with(&format!("{r}\\")))
+}
+
+
 pub fn local_time_string() -> String {
     unsafe {
         let t = GetLocalTime();

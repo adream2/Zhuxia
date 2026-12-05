@@ -8,7 +8,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
-use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use zx_core::win::wide;
 
@@ -144,12 +144,14 @@ pub fn set_window_icon(hwnd: HWND) {
 
 /// 让原生菜单/滚动条跟随深色（uxtheme 的未文档化导出 #135）。
 pub fn set_apps_dark(dark: bool) {
+    use windows::Win32::System::LibraryLoader::{LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
     unsafe {
-        let lib = LoadLibraryW(windows::core::w!("uxtheme.dll"));
-        if lib.is_err() { return; }
+        // 显式只从 System32 找：裸名 `LoadLibraryW` 会先搜 exe 目录（便携版通常用户可写）
+        let lib = LoadLibraryExW(windows::core::w!("uxtheme.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        let Ok(lib) = lib else { return };
         // SetPreferredAppMode(AllowDark = 1 / ForceDark = 2 / ForceLight = 3 / Default = 0)
         let name = windows::core::PCSTR(135 as *const u8);
-        if let Some(f) = GetProcAddress(lib.unwrap(), name) {
+        if let Some(f) = GetProcAddress(lib, name) {
             let f: extern "system" fn(i32) -> i32 = std::mem::transmute(f);
             f(if dark { 2 } else { 3 });
         }

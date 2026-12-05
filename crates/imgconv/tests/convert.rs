@@ -97,11 +97,31 @@ fn never_overwrites_source_and_avoids_collision() {
 }
 
 #[test]
+fn overwrite_refuses_to_replace_source_with_itself() {
+    let d = scratch("self");
+    let src = make_png(&d);
+    let opts = Options { overwrite: true, ..Default::default() };
+
+    // png → png、原地、overwrite。实际拦它的是 `convert()` 开头的 `same_format` 判断，
+    // `plan_output` 里那条"不许输出到自己"只是兜底（两条都该留着：`plan_output` 是
+    // 独立可测的纯函数，将来别处复用它时不能假设调用方已经查过格式）。
+    let err = convert(&src, Target::Png, &opts);
+    assert!(err.is_err(), "同格式原地覆盖必须被拒绝，不能悄悄换掉原图");
+    assert!(src.exists(), "拒绝之后源文件必须原样保留");
+
+    // 换个格式仍然要正常：overwrite 的正当用法不能被这条拦掉
+    let out = convert(&src, Target::WebP, &opts).expect("png → webp overwrite");
+    assert_eq!(out.output.extension().and_then(|e| e.to_str()), Some("webp"));
+}
+
+#[test]
 fn pipe_protocol_roundtrip() {
     use std::sync::mpsc;
     let (tx, rx) = mpsc::channel();
+    // `Sender` 不是 `Sync`，而服务端现在是多线程（`serve` 要求 `Fn + Send + Sync`）。
+    let tx = std::sync::Mutex::new(tx);
     imgconv::pipe::serve(move |t, p| {
-        let _ = tx.send((t, p));
+        if let Ok(g) = tx.lock() { let _ = g.send((t, p)); }
     });
 
     let path = PathBuf::from(r"C:\图片 目录\带 空格.jpg");

@@ -55,7 +55,8 @@ pub fn filter_blocked(candidates: &[String]) -> Vec<String> {
 fn run_netsh(args: &[&str]) -> bool {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let mut cmd = std::process::Command::new("netsh");
+    // 全路径：裸名会被 exe 目录里的同名文件劫持，而本进程是提权的
+    let mut cmd = std::process::Command::new(zx_core::win::system32("netsh.exe"));
     cmd.args(["advfirewall", "firewall"]).args(args)
         .creation_flags(CREATE_NO_WINDOW)
         .stdout(std::process::Stdio::null())

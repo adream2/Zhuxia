@@ -7,6 +7,15 @@ license.workspace = true
 [dependencies]
 serde.workspace = true
 serde_yaml.workspace = true
+serde_json.workspace = true
+# 更新包是 GitHub Release 里的 zip（运行产物），解压只读一个 exe 条目。
+# 与 appicon / quicklook 用同一份配置，别让三处 features 分叉。
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+# zip 的 deflate 后端由 flate2 提供；不显式给后端时 `cargo check -p zx-core` 会报
+# "You need to choose a zlib backend"（整个 workspace 一起编译时才会被别的 crate 带进来）。
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+# 校验 Release 里的 SHA256SUMS.txt：下载到的安装包必须和发布方算出的哈希一致。
+sha2 = "0.10"
 
 [dependencies.windows]
 version = "0.58"

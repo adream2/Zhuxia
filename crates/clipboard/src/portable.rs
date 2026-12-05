@@ -29,6 +29,7 @@ use windows::Win32::Security::Cryptography::*;
 use windows::Win32::UI::Controls::Dialogs::*;
 
 use crate::model::{Entry, Kind};
+use crate::secure;
 use crate::store;
 
 /// 当前格式版本。同时作为 GCM 的 AAD：改了版本号的包不会被旧逻辑硬解。
@@ -176,10 +177,13 @@ pub fn seal(payload: &[u8], pass: &str) -> Result<Vec<u8>, String> {
 fn seal_with(magic: &[u8; 8], rounds: u64, payload: &[u8], pass: &str) -> Result<Vec<u8>, String> {
     let salt = random_bytes(SALT_LEN)?;
     let nonce = random_bytes(NONCE_LEN)?;
-    let key = derive_key(pass, &salt, rounds)?;
+    let mut key = derive_key(pass, &salt, rounds)?;
     let mut tag = [0u8; TAG_LEN];
     // 魔数进 AAD：改了包头版本号也会校验失败，不会出现"按旧格式硬解"的错乱。
     let ct = unsafe { gcm(&key, &nonce, magic, payload, &mut tag, true)? };
+    // 派生的密钥用完立刻擦。它是"口令 → 全量明文"的那把钥匙，留在栈上会一直活到
+    // 被覆盖 / 写进 crash dump / 换页到磁盘（round6 P3-1）。
+    secure::zero(&mut key);
     let mut out = Vec::with_capacity(MAGIC.len() + SALT_LEN + NONCE_LEN + 8 + ct.len() + TAG_LEN);
     out.extend_from_slice(magic);
     out.extend_from_slice(&salt);
@@ -223,8 +227,11 @@ pub fn open(blob: &[u8], pass: &str) -> Result<Vec<u8>, String> {
     let ct = &blob[head..head + len];
     let mut tag = [0u8; TAG_LEN];
     tag.copy_from_slice(&blob[head + len..end]);
-    let key = derive_key(pass, salt, rounds)?;
-    unsafe { gcm(&key, nonce, &magic, ct, &mut tag, false) }
+    let mut key = derive_key(pass, salt, rounds)?;
+    let out = unsafe { gcm(&key, nonce, &magic, ct, &mut tag, false) };
+    // 见 `seal_with`：派生的密钥不留在栈上。
+    secure::zero(&mut key);
+    out
 }
 
 // ---------------------------------------------------------------- 打包
@@ -303,6 +310,9 @@ fn unpack_entries(
     let mut out = Vec::new();
     let mut skipped = 0usize;
     for mut e in entries {
+        // 内容是不是**本机重新落盘**的附件。只有这条路能把一条记录真的变成图片：
+        // 字节是我们自己解出来写下去的，路径也是我们生成的。
+        let mut blob_backed = false;
         if let Some(idx) = e.content.strip_prefix("@blob:") {
             let Some(b) = idx.parse::<usize>().ok().and_then(|i| blobs.get(i)) else {
                 skipped += 1;
@@ -317,20 +327,72 @@ fn unpack_entries(
                 continue;
             };
             e.content = p;
+            blob_backed = true;
         }
-        if let Some(idx) = e.raw.as_deref().and_then(|r| r.strip_prefix("@raw:")) {
-            // 原始格式丢了不影响这条记录本身（文本还在），只是粘贴时不再带格式。
-            e.raw = idx
-                .parse::<usize>()
-                .ok()
-                .and_then(|i| raws.get(i))
-                .and_then(|b| b64().decode(b.data.as_bytes()).ok())
-                .and_then(|bytes| save_raw(&bytes));
+        match e.raw.as_deref() {
+            Some(r) if r.starts_with("@raw:") => {
+                // 原始格式丢了不影响这条记录本身（文本还在），只是粘贴时不再带格式。
+                e.raw = r
+                    .strip_prefix("@raw:")
+                    .and_then(|i| i.parse::<usize>().ok())
+                    .and_then(|i| raws.get(i))
+                    .and_then(|b| b64().decode(b.data.as_bytes()).ok())
+                    .and_then(|bytes| save_raw(&bytes));
+            }
+            // 不是占位符 = 别的机器上的路径，留着只会指向不存在的东西。
+            Some(_) => e.raw = None,
+            None => {}
         }
         e.id = 0;
-        out.push(e);
+        e.hotkey.clear();
+        out.push(sanitize_imported(e, blob_backed));
     }
     (out, skipped)
+}
+
+/// 导入收口：把一条来自外部的记录收敛成"本机可以安全执行"的形态。
+///
+/// 导出包是**别人给的**（口令也是对方给你的），GCM 只能证明"传输过程没被改"，
+/// 证明不了"里面写的东西可信"。以前这里只替换占位符，其余 `content`/`kind` 原样
+/// 进历史——于是一个 `kind: "image"`、`content: "C:\\Windows\\System32\\calc.exe"`
+/// 的条目，能在列表里双击之后被交给 `ShellExecute`（round6 P2-1 实测复现过）。
+///
+/// 现在的口径：**只有 `@blob:` 还原出来的附件才算图片**；文件/视频必须是绝对路径；
+/// 链接必须 http/https；其余一律降级成纯文本（内容照旧显示/粘贴，但不再驱动任何动作）。
+fn sanitize_imported(mut e: Entry, blob_backed: bool) -> Entry {
+    let to_text = |e: &mut Entry| {
+        e.kind = Kind::Text;
+        e.ext = None;
+        e.html = None;
+    };
+    match e.kind {
+        Kind::Image => {
+            if !blob_backed {
+                to_text(&mut e);
+            }
+        }
+        Kind::File | Kind::Video => {
+            let absolute = !e.content.trim().is_empty()
+                && e.content
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .all(|l| Path::new(l).is_absolute());
+            if absolute {
+                e.ext = None;
+            } else {
+                to_text(&mut e);
+            }
+        }
+        Kind::Url => {
+            let c = e.content.trim().to_ascii_lowercase();
+            if !(c.starts_with("http://") || c.starts_with("https://")) {
+                to_text(&mut e);
+            }
+        }
+        Kind::Text | Kind::Code | Kind::RichText => {}
+    }
+    e
 }
 
 /// 收集要写进包里的记录。`include_secrets=false` 时跳过「密钥」分类。
@@ -620,5 +682,64 @@ mod tests {
         let (out, skipped) = unpack_entries(vec![e], &[], &[], |_, _| Some("x".into()), |_| None);
         assert!(out.is_empty());
         assert_eq!(skipped, 1, "引用越界要跳过这一条，不能整包失败");
+    }
+
+    // ------------------------------------------- round6 P2-1：导入包里的内容不可信
+
+    /// 一个 `kind: image`、`content: 某个 exe` 的条目，导入后不能还是图片——
+    /// 否则列表里双击就会把它交给 `ShellExecute`。
+    #[test]
+    fn imported_image_without_blob_is_downgraded_to_text() {
+        let mut e = text(r"C:\Windows\System32\calc.exe");
+        e.kind = Kind::Image;
+        e.ext = Some("png".into());
+        e.html = Some("<b>不是图</b>".into());
+        let (out, skipped) = unpack_entries(vec![e], &[], &[], |_, _| None, |_| None);
+        assert_eq!(skipped, 0);
+        assert_eq!(out[0].kind, Kind::Text, "没有附件支撑的'图片'只能当文本");
+        assert!(out[0].ext.is_none(), "扩展名也要清掉，别再按图片渲染");
+        assert!(out[0].html.is_none());
+        assert_eq!(out[0].content, r"C:\Windows\System32\calc.exe", "内容本身保留（当文本显示）");
+    }
+
+    #[test]
+    fn imported_files_must_be_absolute_paths() {
+        // 相对路径 / 一行合法一行不合法：都降级
+        for bad in ["calc.exe", "C:\\ok.txt\nbad.txt"] {
+            let mut e = text(bad);
+            e.kind = Kind::File;
+            let (out, _) = unpack_entries(vec![e], &[], &[], |_, _| None, |_| None);
+            assert_eq!(out[0].kind, Kind::Text, "{bad:?} 不是全绝对路径，只能当文本");
+        }
+        let mut e = text("C:\\a.txt\nD:\\b.txt");
+        e.kind = Kind::File;
+        let (out, _) = unpack_entries(vec![e], &[], &[], |_, _| None, |_| None);
+        assert_eq!(out[0].kind, Kind::File, "全是绝对路径就保持文件记录");
+        assert!(out[0].ext.is_none());
+    }
+
+    #[test]
+    fn imported_urls_must_be_http() {
+        for (content, want) in [
+            ("https://example.com/a", Kind::Url),
+            ("http://example.com", Kind::Url),
+            ("file:///C:/Windows/System32/calc.exe", Kind::Text),
+            ("ms-settings:privacy", Kind::Text),
+            ("javascript:alert(1)", Kind::Text),
+        ] {
+            let mut e = text(content);
+            e.kind = Kind::Url;
+            let (out, _) = unpack_entries(vec![e], &[], &[], |_, _| None, |_| None);
+            assert_eq!(out[0].kind, want, "{content} 应判成 {want:?}");
+        }
+    }
+
+    /// 非占位符的 `raw` 是"另一台机器上的路径"，留着只会在粘贴时去读一个不存在的文件。
+    #[test]
+    fn imported_raw_path_that_is_not_a_placeholder_is_dropped() {
+        let mut e = text("表格");
+        e.raw = Some(r"D:\old\abcdef.raw".into());
+        let (out, _) = unpack_entries(vec![e], &[], &[], |_, _| None, |_| None);
+        assert!(out[0].raw.is_none());
     }
 }

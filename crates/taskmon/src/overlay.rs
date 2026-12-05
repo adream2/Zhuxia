@@ -1019,21 +1019,13 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             LRESULT(0)
         }
         zx_ui::window::WM_APP_UPDATE_READY => {
-            if let Some(tag) = crate::update::take() {
-                let pick = crate::dialogs::update(&tag);
+            if let Some(rel) = crate::update::take() {
+                let pick = crate::dialogs::update(&rel.version, env!("CARGO_PKG_VERSION"), "来自 GitHub 官方发布");
                 match pick {
-                    0 => crate::cfg_set(|c| c.ignored_update_version = Some(tag.clone())),
-                    2 => {
-                        // 只在 GitHub 分发：直接开 Releases 页面，不需要用户配更新源
-                        let url = zx_core::cfg::UPDATE_PAGE;
-                        unsafe {
-                            let u = zx_core::win::wide(url);
-                            windows::Win32::UI::Shell::ShellExecuteW(
-                                HWND::default(), windows::core::w!("open"),
-                                PCWSTR(u.as_ptr()), PCWSTR::null(), PCWSTR::null(),
-                                windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL);
-                        }
-                    }
+                    0 => crate::cfg_set(|c| c.ignored_update_version = Some(rel.tag.clone())),
+                    // 详情页里有下载进度、校验与安装：把用户送到「通用」而不是直接开浏览器，
+                    // 否则"检查更新"这条链路在界面里就断了（用户以为没反应）。
+                    2 => crate::open_settings_page("general"),
                     _ => {}
                 }
             }

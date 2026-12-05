@@ -63,13 +63,15 @@ unsafe fn shot(rc: RECT, path: &str) {
     let old = SelectObject(mem, bmp);
     let _ = BitBlt(mem, 0, 0, w, h, src, rc.left, rc.top, SRCCOPY);
 
-    let mut bi = BITMAPINFO::default();
-    bi.bmiHeader = BITMAPINFOHEADER {
-        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-        biWidth: w,
-        biHeight: -h,
-        biPlanes: 1,
-        biBitCount: 32,
+    let mut bi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -h,
+            biPlanes: 1,
+            biBitCount: 32,
+            ..Default::default()
+        },
         ..Default::default()
     };
     let mut buf = vec![0u8; (w * h * 4) as usize];

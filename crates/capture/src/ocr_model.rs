@@ -27,6 +27,13 @@ const GH_PROXIES: [&str; 3] = ["https://ghfast.top/", "https://gh-proxy.com/", "
 const DET_FILE: &str = "det.onnx";
 const REC_FILE: &str = "rec.onnx";
 const KEYS_FILE: &str = "keys.txt";
+/// 装好模型时写下的哈希清单（格式与发布物的 SHA256SUMS 一致）。
+///
+/// 它的用途要说清楚：**只防损坏，不防篡改**。清单和模型在同一个用户可写目录里，
+/// 同用户进程能同时改两者。真要防篡改得靠签名 + 受保护目录，不是靠这个文件。
+/// 它挡住的是真实发生过的问题：半截下载、复制中断、磁盘写坏的模型被当成"已安装"，
+/// 然后 OCR 一路报"识别失败"，用户完全看不出是模型坏了。
+const SUMS_FILE: &str = "SHA256SUMS.txt";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Source {
@@ -41,6 +48,8 @@ pub enum Source {
 #[derive(Clone, Debug, Default)]
 pub struct Status {
     pub installed: bool,
+    /// 文件在、大小对，但哈希对不上：模型坏了，得重下。与"没装"要分开说。
+    pub damaged: bool,
     pub dir: PathBuf,
     pub bytes: u64,
     pub det: bool,
@@ -68,16 +77,82 @@ pub fn status() -> Status {
         }
     }
     st.bytes = total;
-    st.installed = st.det && st.rec && st.keys;
+    let by_size = st.det && st.rec && st.keys;
+    // 大小对得上再验哈希：清单缺失（老版本装的）时 verify_sums 返回 true，按老行为放行
+    if by_size && !sums_ok() {
+        st.damaged = true;
+        zx_core::log::warn("OCR 模型哈希与安装时记录的清单不一致，按未安装处理（请重新下载）");
+    } else {
+        st.installed = by_size;
+    }
     st
+}
+
+/// 装好模型后写下哈希清单。失败不影响安装，只记一条日志。
+fn write_sums() -> Result<(), String> {
+    let d = dir();
+    let mut text = String::new();
+    for name in [DET_FILE, REC_FILE, KEYS_FILE] {
+        let h = zx_core::update::sha256_file(&d.join(name))
+            .map_err(|e| format!("计算 {name} 的哈希失败：{e}"))?;
+        text.push_str(&format!("{h}  {name}\n"));
+    }
+    std::fs::write(d.join(SUMS_FILE), text).map_err(|e| format!("写校验清单失败：{e}"))?;
+    VERIFIED.store(0, Ordering::SeqCst);
+    Ok(())
+}
+
+/// 校验结果缓存：0 = 还没验，1 = 通过，2 = 不通过。
+///
+/// 15MB 的模型每次 OCR 前都算一遍 sha256 是不可接受的（status() 会被频繁调），
+/// 所以只算一次；安装 / 删除时把缓存打回"还没验"。
+static VERIFIED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+fn sums_ok() -> bool {
+    match VERIFIED.load(Ordering::SeqCst) {
+        1 => true,
+        2 => false,
+        _ => {
+            let ok = verify_sums();
+            VERIFIED.store(if ok { 1 } else { 2 }, Ordering::SeqCst);
+            ok
+        }
+    }
+}
+
+fn verify_sums() -> bool {
+    let d = dir();
+    let Ok(text) = std::fs::read_to_string(d.join(SUMS_FILE)) else {
+        // 没有清单：老版本装的模型，或用户手工放进去的。按原有的"大小判断"放行。
+        return true;
+    };
+    for name in [DET_FILE, REC_FILE, KEYS_FILE] {
+        let want = text.lines().find_map(|line| {
+            let mut it = line.split_whitespace();
+            let hash = it.next()?;
+            let file = it.next().unwrap_or("").trim_start_matches('*');
+            if file == name { Some(hash.to_string()) } else { None }
+        });
+        let Some(want) = want else {
+            zx_core::log::warn(format!("OCR 校验清单里没有 {name}，按损坏处理"));
+            return false;
+        };
+        match zx_core::update::sha256_file(&d.join(name)) {
+            Ok(got) if got.eq_ignore_ascii_case(&want) => {}
+            Ok(_) => return false,
+            Err(_) => return false,
+        }
+    }
+    true
 }
 
 pub fn remove() -> std::io::Result<()> {
     crate::ppocr::unload();
     let d = dir();
-    for name in [DET_FILE, REC_FILE, KEYS_FILE] {
+    for name in [DET_FILE, REC_FILE, KEYS_FILE, SUMS_FILE] {
         let _ = std::fs::remove_file(d.join(name));
     }
+    VERIFIED.store(0, Ordering::SeqCst);
     let _ = std::fs::remove_dir(&d);
     Ok(())
 }
@@ -135,6 +210,9 @@ pub fn download(source: Source, custom_base: &str) -> Result<(), String> {
         }
         zx_core::log::warn(format!("OCR 模型下载失败：{e}"));
     } else {
+        if let Err(e) = write_sums() {
+            zx_core::log::warn(format!("OCR 模型已下载，但记校验清单失败：{e}"));
+        }
         zx_core::log::info("OCR 模型下载完成");
     }
     result
@@ -264,7 +342,14 @@ pub fn install_from_dir(src: &Path) -> Result<(), String> {
         return Err(format!("缺少文件：{}", missing.join(" / ")));
     }
     let st = status();
-    if st.installed { Ok(()) } else { Err("文件大小不对，可能不是 PP-OCRv4 模型".into()) }
+    if st.installed {
+        if let Err(e) = write_sums() {
+            zx_core::log::warn(format!("OCR 模型已导入，但记校验清单失败：{e}"));
+        }
+        Ok(())
+    } else {
+        Err("文件大小不对，可能不是 PP-OCRv4 模型".into())
+    }
 }
 
 // ---------------------------------------------------------------- HTTP

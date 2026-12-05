@@ -109,7 +109,12 @@ pub fn protect_file_in_place(path: &Path) -> bool {
     crate::store::write_atomic(path, &sealed)
 }
 
-/// 安全删除：先覆写再删，避免旧明文留在空闲簇里被捡到。
+/// 尽力擦一把再删：把文件开头**最多 16 MB** 覆写成零，然后删。
+///
+/// 别把这件事说大：它在 SSD（磨损均衡会把你覆写的簇挪到别处）、写时复制/快照、
+/// 日志式文件系统上都**不保证**旧数据不可恢复；超过 16 MB 的尾巴也留着。它只是让
+/// "顺手用文件恢复工具看看"这种级别的事变难一点。真正的敏感数据靠加密（本文件上半部分
+/// 的 DPAPI 那条路），不靠删除。
 pub fn shred(path: &Path) {
     if let Ok(meta) = std::fs::metadata(path) {
         if meta.is_file() {

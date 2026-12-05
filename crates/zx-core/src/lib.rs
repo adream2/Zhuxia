@@ -13,6 +13,7 @@ pub mod monitor;
 pub mod pipe;
 pub mod shell;
 pub mod store;
+pub mod update;
 pub mod win;
 
 pub use monitor::{displays, DisplayInfo};

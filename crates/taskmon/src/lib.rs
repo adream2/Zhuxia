@@ -46,6 +46,27 @@ pub fn set_panel_opener(f: impl Fn() -> bool + Send + Sync + 'static) {
     let _ = PANEL.set(Box::new(f));
 }
 
+/// 宿主注入的"打开设置并跳到某一页"实现（托盘/更新提醒的「查看详情」用）。
+///
+/// 没有注入时退化为 [`open_settings`]：老宿主（或测试）里至少还能打开面板。
+type PageOpener = Box<dyn Fn(&str) -> bool + Send + Sync>;
+
+static PANEL_PAGE: std::sync::OnceLock<PageOpener> = std::sync::OnceLock::new();
+
+pub fn set_panel_page_opener(f: impl Fn(&str) -> bool + Send + Sync + 'static) {
+    let _ = PANEL_PAGE.set(Box::new(f));
+}
+
+/// 打开设置面板并直达 `page`（`general` / `imgbed` …）。
+pub fn open_settings_page(page: &str) {
+    if let Some(f) = PANEL_PAGE.get() {
+        if f(page) {
+            return;
+        }
+    }
+    open_settings();
+}
+
 /// 宿主注入的"关掉设置面板"实现。面板是独立进程，退出常驻时必须一并结束它。
 static PANEL_CLOSER: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>> = std::sync::OnceLock::new();
 
