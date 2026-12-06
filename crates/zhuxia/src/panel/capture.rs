@@ -92,8 +92,14 @@ pub(crate) fn record_view() -> Value {
     };
     // 给界面一个"这档画质大概多少 Mbps"的直观值（按 1080p 估）
     let mbps_1080 = capture::record::mp4::bitrate_for(1920, 1080, r.fps, r.bpp);
+    let rows = hotkey_rows();
+    let rec = zx_core::hotkey::find(&rows, 2);
     json!({
         "enabled": r.enabled,
+        "hotkey": r.hotkey,
+        "hotkeyActive": rec.map(|s| s.active.clone()).unwrap_or_default(),
+        "hotkeyError": rec.map(|s| s.error.clone()).unwrap_or_default(),
+        "hotkeyWarning": zx_core::hotkey::conflict_hint(&r.hotkey).unwrap_or(""),
         "format": r.format.key(),
         "quality": quality,
         "mbps1080": (mbps_1080 as f64 / 1_000_000.0 * 10.0).round() / 10.0,
@@ -209,20 +215,9 @@ pub(crate) fn ocr_model_remove() -> Value {
     json!({ "ok": true })
 }
 
-/// 常驻进程把热键状态写在 exe 目录，设置页（另一个进程）读它。
-pub(crate) fn hotkey_state() -> (String, String) {
-    let path = zx_core::cfg::run_dir().join("capture-hotkey.txt");
-    let Ok(text) = std::fs::read_to_string(path) else { return (String::new(), String::new()) };
-    let mut active = String::new();
-    let mut error = String::new();
-    for line in text.lines() {
-        if let Some(v) = line.strip_prefix("active=") {
-            active = v.trim().to_string();
-        } else if let Some(v) = line.strip_prefix("error=") {
-            error = v.trim().to_string();
-        }
-    }
-    (active, error)
+/// 常驻进程把热键状态写在 exe 目录（`hotkeys.capture.json`），设置页（另一个进程）读它。
+fn hotkey_rows() -> Vec<zx_core::hotkey::Status> {
+    zx_core::hotkey::read("capture")
 }
 
 pub(crate) fn capture_view() -> Value {
@@ -231,12 +226,15 @@ pub(crate) fn capture_view() -> Value {
     // saveDirRaw 是用户填的值（可能为空 = 用默认），saveDir 是解析后的绝对路径。
     // 输入框要回显前者，否则"留空用默认"这个语义一保存就变成写死默认路径。
     let raw = cfg.capture.clone().unwrap_or_default().save_dir.unwrap_or_default();
-    let (hotkey_active, hotkey_error) = hotkey_state();
+    let rows = hotkey_rows();
+    let cap = zx_core::hotkey::find(&rows, 1);
     json!({
         "enabled": c.enabled,
         "hotkey": c.hotkey,
-        "hotkeyActive": hotkey_active,
-        "hotkeyError": hotkey_error,
+        "hotkeyActive": cap.map(|s| s.active.clone()).unwrap_or_default(),
+        "hotkeyError": cap.map(|s| s.error.clone()).unwrap_or_default(),
+        // 撞浏览器/系统常用键时提前说，别等用户发现 F5 失灵
+        "hotkeyWarning": zx_core::hotkey::conflict_hint(&c.hotkey).unwrap_or(""),
         "saveDir": c.save_dir.to_string_lossy(),
         "saveDirRaw": raw,
         "autoSave": c.auto_save,

@@ -145,7 +145,13 @@ impl Countdown {
         // 遇到深色终端/网页面就糊成一片（用户看不出那是"倒计时"，只当是画面脏了）。
         let fs = 14.0 * s;
         let sub_small = (fs * 0.86).max(9.0);
-        let line2 = "按 Ctrl+Shift+R 可取消 · 现在还能摆好窗口";
+        // 热键是可配的，也可能是关的（空串）——文案跟着配置走，别再写死。
+        let hk = crate::cfg().record.hotkey;
+        let line2 = if hk.trim().is_empty() {
+            "现在还能摆好窗口 · 到点自动开始".to_string()
+        } else {
+            format!("按 {hk} 可取消 · 现在还能摆好窗口")
+        };
         let sub_h = fs * 1.7 + sub_small * 1.7;
         let avail_h = (h - 24.0 * s).max(60.0 * s);
         let mut d = (w.min(h) * 0.42).clamp(120.0 * s, 360.0 * s);
@@ -155,7 +161,7 @@ impl Countdown {
             // 不许用 clamp：min > max 会 panic，而且小到 60px 的选区本来也放不下圆盘
             d = d.min((avail_h - 26.0 * s).max(24.0 * s));
         }
-        let text_w = design::measure(c, line2, sub_small, 400)
+        let text_w = design::measure(c, &line2, sub_small, 400)
             .max(design::measure(c, "即将开始录制", fs, 600));
         let card_w = (d + 96.0 * s)
             .max(if wide_enough { text_w + 56.0 * s } else { 0.0 })
@@ -241,7 +247,7 @@ impl Countdown {
             );
             design::text(
                 c,
-                line2,
+                &line2,
                 card_x,
                 sub_y + fs * 1.7,
                 card_w,

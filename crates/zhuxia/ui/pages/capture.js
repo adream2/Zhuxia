@@ -103,14 +103,19 @@ function pageCapture() {
     "冻结屏幕 → 框选/单击窗口 → 标注 → 复制/保存/贴图。美化、拼接、长截图、文字识别都在编辑器工具条里，全部本地完成。"));
 
   const c0 = h("div", "card");
-  c0.append(row("启用截图模块", "关闭后不注册热键（重启生效）", sw(v.enabled, (x) => cappatch({ enabled: x }))));
-  const hkHint = v.hotkeyError
-    ? "⚠ " + v.hotkeyError + (v.hotkeyActive ? "，已临时改用 " + v.hotkeyActive : "，截图目前无法用热键唤起")
-    : (v.hotkeyActive
-        ? "已注册：" + v.hotkeyActive + "；解析规则与剪贴板模块共用，必须带修饰键"
-        : "默认 Alt+A；解析规则与剪贴板模块共用，必须带修饰键");
+  c0.append(row("启用截图模块", "关闭后立即注销热键，不再占用任何按键", sw(v.enabled, (x) => cappatch({ enabled: x }))));
+  // 空串 = 关闭：不再偷偷回落到 Ctrl+Alt+A，用户想关就得真能关掉。
+  const hkOff = !(v.hotkey || "").trim();
+  const hkWarn = v.hotkeyWarning ? "。⚠ " + v.hotkeyWarning : "";
+  const hkHint = !v.enabled
+    ? "截图模块已关闭，热键不注册" + hkWarn
+    : hkOff
+      ? "已关闭：全局不再占用任何按键，仍可从托盘菜单进截图" + hkWarn
+      : v.hotkeyError
+        ? v.hotkeyError + (v.hotkeyActive ? "，已临时改用 " + v.hotkeyActive : "，截图目前无法用热键唤起") + hkWarn
+        : (v.hotkeyActive ? "已生效：" + v.hotkeyActive : "等待常驻进程注册") + hkWarn;
   c0.append(row("截图热键", hkHint,
-    textInput(v.hotkey, "Alt+A", (x) => cappatch({ hotkey: x }))));
+    hkInput(v.hotkey, "Alt+A", (x) => cappatch({ hotkey: x }))));
   const openDir = h("button", "btn", "打开目录");
   openDir.onclick = () => inv("capture_open_dir");
   c0.append(row("保存目录", "留空 = 图片\\Zhuxia（默认）",

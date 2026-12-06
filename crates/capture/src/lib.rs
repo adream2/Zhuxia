@@ -77,6 +77,9 @@ pub fn start() {
     let c = cfg();
     if !c.enabled {
         zx_core::log::info("截图模块已禁用（settings.yaml → capture.enabled）");
+        // 热键线程没起来就不会发布状态，旧文件会一直留着上次的"已生效：Alt+A"，
+        // 设置页照着它显示——用户按下去没反应，看起来就是这次修复没生效。
+        zx_core::hotkey::clear("capture");
         return;
     }
     overlay::register();
@@ -84,7 +87,7 @@ pub fn start() {
     hotkeys::start();
     maintenance();
     zx_core::log::info(format!(
-        "截图模块已启动：热键配置 {}（实际注册结果见 capture-hotkey.txt），保存目录 {}，自动存盘={}",
+        "截图模块已启动：热键配置 {}（实际注册结果见 hotkeys.capture.json），保存目录 {}，自动存盘={}",
         c.hotkey,
         c.save_dir.display(),
         c.auto_save

@@ -51,6 +51,35 @@ pub(crate) fn clipboard_open_dir() {
     shell_open(&dir.to_string_lossy());
 }
 
+/// 热键槽位的状态 + 撞车提醒，顺序固定：主界面 / 纯文本 / 顺序粘贴 / 搜索。
+fn hotkey_view(c: &zx_core::ClipboardSettings) -> Value {
+    let ids = [1, 2, 3, 4];
+    let texts = [
+        c.hotkey.as_str(),
+        c.plain_paste_hotkey.as_str(),
+        c.sequential_hotkey.as_str(),
+        c.search_hotkey.as_str(),
+    ];
+    let rows = zx_core::hotkey::read("clipboard");
+    Value::Array(
+        ids.iter()
+            .zip(texts)
+            .map(|(id, text)| {
+                let st = zx_core::hotkey::find(&rows, *id);
+                json!({
+                    "id": id,
+                    "text": text,
+                    "active": st.map(|s| s.active.clone()).unwrap_or_default(),
+                    "error": st.map(|s| s.error.clone()).unwrap_or_default(),
+                    // 主动关闭（留空 / 模块关掉）不是错误，前端别画成红字
+                    "off": st.map(|s| s.off).unwrap_or(false),
+                    "warning": zx_core::hotkey::conflict_hint(text).unwrap_or(""),
+                })
+            })
+            .collect(),
+    )
+}
+
 /// 设置页要展示的剪贴板配置（全部是生效值，不是 Option）。
 pub(crate) fn clip_view() -> Value {
     let c = zx_core::cfg::cfg().clipboard();
@@ -73,6 +102,7 @@ pub(crate) fn clip_view() -> Value {
         "plainPasteHotkey": c.plain_paste_hotkey,
         "sequentialHotkey": c.sequential_hotkey,
         "searchHotkey": c.search_hotkey,
+        "hotkeys": hotkey_view(&c),
         "sequentialMode": c.sequential_mode,
         "pasteMethod": c.paste_method,
         "privacy": c.privacy,

@@ -52,6 +52,9 @@ pub fn start() {
     let cfg = cfg();
     if !cfg.enabled {
         zx_core::log::info("剪贴板模块已禁用（settings.yaml → clipboard.enabled）");
+        // 热键线程不启动就不会发布状态，旧文件会一直留着上次的"已生效：Alt+C"，
+        // 设置页照着它显示，用户会以为热键还在。
+        zx_core::hotkey::clear("clipboard");
         return;
     }
     // 先建存储（会清理上次残留的会话图片与无引用附件）

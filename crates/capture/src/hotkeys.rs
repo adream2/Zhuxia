@@ -5,27 +5,33 @@
 //! 于是整个模块只有一条消息循环、一个窗口过程族，不需要像剪贴板那样再做一层
 //! "dispatcher 窗口 + PostMessage 转发"。
 //!
-//! 热键解析在 `zx_core::hotkey`（与剪贴板共用同一份语法）。
+//! 热键解析/注册/禁用/冲突/注销都在 `zx_core::hotkey`（与剪贴板、图床共用同一套）；
+//! 这里只负责"配置 → 槽位"和"`WM_HOTKEY` → 动作"。
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, UnregisterHotKey, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT,
-};
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetMessageW, PostThreadMessageW, SetTimer, TranslateMessage, MSG, WM_HOTKEY,
     WM_TIMER,
 };
 
+use zx_core::hotkey::{self, Slot};
+
 use crate::overlay;
 
 const ID_CAPTURE: i32 = 1;
-/// 录屏入口。固定 `Ctrl+Shift+R`，刻意**不用** `Ctrl+R`——那个键在覆盖层里表示
-/// "把已框好的选区拿去录"，全局也占着会让同一次按键触发两遍。
+/// 录屏入口，热键由 `capture.record.hotkey` 决定（空 = 不注册）。
+///
+/// 老版本写死 `Ctrl+Shift+R`——那是浏览器的强制刷新，全局注册等于把刷新抢走，
+/// 而且没有配置项，用户除了"关掉整个录屏模块"别无他法。现在它是普通槽位。
 const ID_RECORD: i32 = 2;
-/// 配置的热键被占用时依次尝试（微信默认把 Alt+A 拿去做截屏，冲突很常见）。
-const FALLBACKS: [&str; 3] = ["Ctrl+Alt+A", "Ctrl+Shift+A", "Alt+Shift+A"];
+/// 截图热键被占用时依次尝试（微信默认把 Alt+A 拿去做截屏，冲突很常见）。
+///
+/// 只给截图留兜底：它是最常用的入口，失败了等于功能不存在。录屏/图床不兜底——
+/// 悄悄绑一个用户没选过的键，比"注册失败"更让人困惑。
+/// 列表里也不要放浏览器快捷键（`Ctrl+Shift+A` 是 Firefox 附加组件页）。
+const CAPTURE_FALLBACKS: [&str; 3] = ["Ctrl+Alt+A", "Alt+Shift+A", "Ctrl+Alt+S"];
 const WM_RELOAD_HOTKEY: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 61;
 const WM_TRIGGER: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 62;
 const WM_TRIGGER_RECORD: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 63;
@@ -137,67 +143,29 @@ pub fn reload() {
     }
 }
 
-/// 把"当前实际生效的热键 / 期望的热键 / 失败原因"写到 exe 目录，
-/// 设置页（独立进程）读它来显示状态——进程间的内存不共享，这是最省事的通道。
-fn publish(active: &str, wanted: &str, error: &str) {
-    let path = zx_core::cfg::run_dir().join("capture-hotkey.txt");
-    let text = format!("active={active}\nwanted={wanted}\nerror={error}\n");
-    let _ = std::fs::write(path, text);
-}
-
+/// 重新解析配置并注册全部热键；状态写进 `<exe>/hotkeys.capture.json` 给设置页读。
 fn register_all() {
-    unsafe {
-        let _ = UnregisterHotKey(None, ID_CAPTURE);
-        let _ = UnregisterHotKey(None, ID_RECORD);
-        // 录屏入口：Ctrl+Shift+R。模块禁用时不要再注册——否则用户按下去会看到
-        // 选区、框完却什么都没录（设置页写的是"关闭后热键不工作"）。
-        if crate::cfg().record.enabled {
-            if RegisterHotKey(None, ID_RECORD, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, b'R' as u32).is_ok() {
-                zx_core::log::info("录屏热键已注册：Ctrl+Shift+R");
-            } else {
-                zx_core::log::warn("录屏热键 Ctrl+Shift+R 注册失败（被别的程序占用？）");
-            }
-        } else {
-            zx_core::log::info("录屏已禁用：Ctrl+Shift+R 不注册");
-        }
-        let cfg = crate::cfg();
-        let wanted = cfg.hotkey.trim().to_string();
-        let mut tried: Vec<String> = Vec::new();
-        let mut last_err = String::new();
-
-        for cand in std::iter::once(wanted.clone())
-            .chain(FALLBACKS.iter().map(|s| s.to_string()))
-        {
-            let cand = cand.trim().to_string();
-            if cand.is_empty() || tried.contains(&cand) {
-                continue;
-            }
-            tried.push(cand.clone());
-            let Some((mods, vk)) = zx_core::hotkey::parse(&cand) else {
-                last_err = format!("{cand} 格式不合法");
-                continue;
-            };
-            match RegisterHotKey(None, ID_CAPTURE, mods | MOD_NOREPEAT, vk as u32) {
-                Ok(()) => {
-                    if cand == wanted {
-                        zx_core::log::info(format!("截图热键已注册：{cand}"));
-                        publish(&cand, &wanted, "");
-                    } else {
-                        // 不能静默换键：用户按原热键没反应会以为功能坏了
-                        let why = format!("{wanted} 已被别的程序占用");
-                        zx_core::log::warn(format!("{why}，已临时改用 {cand}（可在设置里改）"));
-                        publish(&cand, &wanted, &why);
-                    }
-                    return;
-                }
-                Err(e) => {
-                    last_err = format!("{cand} 注册失败（{e}）");
-                }
-            }
-        }
-        zx_core::log::warn(format!(
-            "截图热键全部注册失败（最后一个：{last_err}），请在设置里换一个组合键"
-        ));
-        publish("", &wanted, &last_err);
-    }
+    let cfg = crate::cfg();
+    let rec = cfg.record;
+    let slots = [
+        Slot {
+            id: ID_CAPTURE,
+            label: "截图",
+            text: &cfg.hotkey,
+            // 模块关掉就不再注册：以前这个开关写着"重启生效"，因为热键根本没跟着读它。
+            enabled: cfg.enabled,
+            fallbacks: &CAPTURE_FALLBACKS,
+        },
+        Slot {
+            id: ID_RECORD,
+            label: "录屏",
+            text: &rec.hotkey,
+            enabled: rec.enabled,
+            fallbacks: &[],
+        },
+    ];
+    let rows = hotkey::apply("capture", &slots);
+    hotkey::publish("capture", &rows);
+    zx_core::log::info(format!("截图/录屏热键：{}", hotkey::summary(&rows)));
 }
+

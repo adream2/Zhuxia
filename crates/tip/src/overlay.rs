@@ -25,8 +25,8 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey};
 use windows::Win32::UI::WindowsAndMessaging::*;
+use zx_core::hotkey::{self, Slot};
 use zx_ui::{luma, Canvas, TextAlign, VAlign};
 
 use crate::content::{self, Item};
@@ -59,7 +59,6 @@ const COMPUTE_DELAY_MS: u32 = 45;
 static HWND_ATOM: AtomicIsize = AtomicIsize::new(0);
 static LAST_REQ_TICK: AtomicU32 = AtomicU32::new(0);
 static COMPUTE_PENDING: AtomicBool = AtomicBool::new(false);
-static HOTKEY_ON: AtomicBool = AtomicBool::new(false);
 
 fn slot() -> &'static Mutex<Vec<Item>> {
     static S: OnceLock<Mutex<Vec<Item>>> = OnceLock::new();
@@ -484,27 +483,24 @@ impl TipWin {
     }
 
     fn apply_hotkey(&mut self) {
-        unsafe {
-            if HOTKEY_ON.swap(false, Ordering::SeqCst) {
-                let _ = UnregisterHotKey(self.hwnd, HOTKEY_ID);
-            }
-        }
+        // 统一走 zx_core：先解绑再绑（同一个 id 重复 Register 会失败），自动带
+        // MOD_NOREPEAT（按住不放不会连续呼出），失败原因写进状态文件给面板显示。
         let text = crate::hotkey_text();
-        if !crate::enabled() || text.trim().is_empty() {
-            return;
-        }
-        let Some((mods, vk)) = zx_core::hotkey::parse(&text) else {
-            zx_core::log::warn(format!("输入法提示：热键「{text}」格式无效（需要至少一个修饰键）"));
-            return;
-        };
-        match unsafe { RegisterHotKey(self.hwnd, HOTKEY_ID, mods, vk as u32) } {
-            Ok(()) => {
-                HOTKEY_ON.store(true, Ordering::SeqCst);
-                zx_core::log::info(format!("输入法提示：呼出热键 {text} 已注册"));
+        let slots = [Slot {
+            id: HOTKEY_ID,
+            label: "输入法提示",
+            text: &text,
+            enabled: crate::enabled(),
+            fallbacks: &[],
+        }];
+        let rows = hotkey::apply_on("tip", Some(self.hwnd), &slots);
+        hotkey::publish("tip", &rows);
+        if let Some(st) = hotkey::find(&rows, HOTKEY_ID) {
+            if !st.active.is_empty() {
+                zx_core::log::info(format!("输入法提示：呼出热键 {} 已注册", st.active));
+            } else if crate::enabled() && !text.trim().is_empty() {
+                zx_core::log::warn(format!("输入法提示：{}", st.error));
             }
-            Err(e) => zx_core::log::warn(format!(
-                "输入法提示：热键「{text}」注册失败（可能被其它程序占用）：{e}"
-            )),
         }
     }
 

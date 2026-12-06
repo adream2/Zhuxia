@@ -1,23 +1,23 @@
-//! 图床热键线程：`Ctrl+Shift+U` 上传剪贴板图片。
+//! 图床热键线程：默认 `Ctrl+Shift+U` 上传剪贴板图片。
 //!
-//! 没有窗口，只有 `RegisterHotKey` + 消息循环。热键绑定线程，所以注册与处理必须在
-//! 同一条线程上；工作线程（上传）是另一条，热键回调只负责把任务丢进队列。
+//! 没有窗口，只有热键 + 消息循环。热键绑定线程，所以注册与处理必须在同一条线程上；
+//! 工作线程（上传）是另一条，热键回调只负责把任务丢进队列。
 //!
-//! 实际生效的热键写到 `<exe>/imgbed-hotkey.txt`：设置面板是独立进程，读文件比
-//! 跨进程共享内存省事（和截图/手势一个套路）。
+//! 注册/禁用/冲突/注销统一走 `zx_core::hotkey`，状态写到
+//! `<exe>/hotkeys.imgbed.json` 给设置面板（独立进程）读。
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use windows::Win32::Foundation::{LPARAM, WPARAM};
-use windows::Win32::UI::Input::KeyboardAndMouse::{MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey};
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetMessageW, PostThreadMessageW, MSG, TranslateMessage, WM_HOTKEY, WM_TIMER,
 };
 
+use zx_core::hotkey::{self, Slot};
+
 const ID_UPLOAD: i32 = 1;
 const WM_RELOAD: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 63;
 const WM_UPLOAD_CLIPBOARD: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 64;
-const FALLBACKS: [&str; 2] = ["Ctrl+Alt+U", "Alt+Shift+U"];
 
 static TID: AtomicU32 = AtomicU32::new(0);
 
@@ -80,74 +80,28 @@ pub fn reload() {
     }
 }
 
-pub fn publish(active: &str, wanted: &str, error: &str) {
-    let path = zx_core::cfg::run_dir().join("imgbed-hotkey.txt");
-    let _ = std::fs::write(path, format!("active={active}\nwanted={wanted}\nerror={error}\n"));
-}
-
 fn register_all() {
-    unsafe {
-        let _ = UnregisterHotKey(None, ID_UPLOAD);
-        let cfg = crate::cfg();
-        if !cfg.enabled {
-            publish("", "", "模块已禁用");
-            return;
-        }
-        let wanted = cfg.hotkey.trim().to_string();
-        if wanted.is_empty() {
-            publish("", "", "");
-            zx_core::log::info("图床热键未配置（可在设置里填，例如 Ctrl+Shift+U）");
-            return;
-        }
-        let mut tried: Vec<String> = Vec::new();
-        let mut last_err = String::new();
-        for cand in std::iter::once(wanted.clone()).chain(FALLBACKS.iter().map(|s| s.to_string())) {
-            let cand = cand.trim().to_string();
-            if cand.is_empty() || tried.contains(&cand) {
-                continue;
-            }
-            tried.push(cand.clone());
-            let Some((mods, vk)) = zx_core::hotkey::parse(&cand) else {
-                last_err = format!("{cand} 格式不合法");
-                continue;
-            };
-            match RegisterHotKey(None, ID_UPLOAD, mods | MOD_NOREPEAT, vk as u32) {
-                Ok(()) => {
-                    if cand == wanted {
-                        zx_core::log::info(format!("图床热键已注册：{cand}"));
-                        publish(&cand, &wanted, "");
-                    } else {
-                        let why = format!("{wanted} 已被别的程序占用");
-                        zx_core::log::warn(format!("{why}，已临时改用 {cand}"));
-                        publish(&cand, &wanted, &why);
-                    }
-                    return;
-                }
-                Err(e) => last_err = format!("{cand} 注册失败（{e}）"),
-            }
-        }
-        zx_core::log::warn(format!("图床热键全部注册失败（{last_err}）"));
-        publish("", &wanted, &last_err);
+    let cfg = crate::cfg();
+    let slots = [Slot {
+        id: ID_UPLOAD,
+        label: "图床上传",
+        text: &cfg.hotkey,
+        // 模块关掉就整条不注册；热键单独留空也是关闭，两者互不覆盖。
+        enabled: cfg.enabled,
+        // 不兜底：图床是低频操作，悄悄换一个用户没选过的键只会制造困惑。
+        fallbacks: &[],
+    }];
+    let rows = hotkey::apply("imgbed", &slots);
+    hotkey::publish("imgbed", &rows);
+    zx_core::log::info(format!("图床热键：{}", hotkey::summary(&rows)));
+}
+
+/// 给设置页读状态用：(实际生效, 配置值, 错误)。
+pub fn state() -> (String, String, String) {
+    let rows = hotkey::read("imgbed");
+    match hotkey::find(&rows, ID_UPLOAD) {
+        Some(st) => (st.active.clone(), st.wanted.clone(), st.error.clone()),
+        None => (String::new(), String::new(), String::new()),
     }
 }
 
-/// 给设置页读状态用。
-pub fn state() -> (String, String, String) {
-    let path = zx_core::cfg::run_dir().join("imgbed-hotkey.txt");
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return (String::new(), String::new(), String::new());
-    };
-    let mut active = String::new();
-    let mut wanted = String::new();
-    let mut error = String::new();
-    for line in text.lines() {
-        if let Some(v) = line.strip_prefix("active=") {
-            active = v.trim().to_string();
-        } else if let Some(v) = line.strip_prefix("wanted=") {
-            wanted = v.trim().to_string();
-        } else if let Some(v) = line.strip_prefix("error=") {
-            error = v.trim().to_string();
-        }
-    }
-    (active, wanted, error)
-}

@@ -52,6 +52,8 @@ fn tip_runtime() -> (bool, bool) {
 pub(crate) fn tip_view() -> Value {
     let c = zx_core::cfg::cfg().tip();
     let (window, hook) = tip_runtime();
+    let hk = zx_core::hotkey::read("tip");
+    let hk = zx_core::hotkey::find(&hk, 1);
     json!({
         "enabled": c.enabled,
         "showIme": c.show_ime,
@@ -67,6 +69,9 @@ pub(crate) fn tip_view() -> Value {
         "durationMs": c.duration_ms,
         "fontSize": c.font_size,
         "hotkey": c.hotkey,
+        "hotkeyActive": hk.map(|s| s.active.clone()).unwrap_or_default(),
+        "hotkeyError": hk.map(|s| s.error.clone()).unwrap_or_default(),
+        "hotkeyWarning": zx_core::hotkey::conflict_hint(&c.hotkey).unwrap_or(""),
         "runtime": {
             "alive": taskmon::runtime::instance_alive(),
             "window": window,

@@ -242,6 +242,11 @@ pub struct RecordLayoutCfg {
 #[serde(rename_all = "camelCase", default)]
 pub struct RecordCfg {
     pub enabled: Option<bool>,
+    /// 录屏入口热键。**空串 = 关闭该热键**（录屏仍可从截图工具条进入）。
+    ///
+    /// 老版本这里是写死的 `Ctrl+Shift+R`——那是浏览器「强制刷新」，
+    /// 全局注册等于把浏览器 F5 抢走了，而且没有配置项，用户关不掉。
+    pub hotkey: Option<String>,
     /// `video`（MP4/H.264）或 `gif`。两种能力的参数语义不同，默认值也不同。
     pub format: Option<String>,
     /// 画质档：`lite` / `standard` / `high`，对应 0.06 / 0.13 / 0.25 bpp。
@@ -288,6 +293,8 @@ impl RecordFormat {
 #[derive(Clone, Debug, PartialEq)]
 pub struct RecordSettings {
     pub enabled: bool,
+    /// 录屏全局热键（空 = 不注册）。
+    pub hotkey: String,
     pub format: RecordFormat,
     /// bpp（每像素每帧比特数），只在视频格式下用于换算码率
     pub bpp: f64,
@@ -1263,8 +1270,10 @@ impl Settings {
             sound_volume: c.sound_volume.unwrap_or(1.0).clamp(0.0, 1.0),
             hotkey: c.hotkey.unwrap_or_else(|| "Alt+C".into()),
             plain_paste_hotkey: c.plain_paste_hotkey.unwrap_or_default(),
-            sequential_hotkey: c.sequential_hotkey.unwrap_or_else(|| "Alt+V".into()),
-            search_hotkey: c.search_hotkey.unwrap_or_else(|| "Alt+F".into()),
+            // Alt+V / Alt+F 是 Firefox 的「查看」「文件」菜单，全局抢走会让浏览器菜单失灵，
+            // 默认改成带 Shift 的组合（Windows 只把裸 Alt+Shift 当输入法切换）。
+            sequential_hotkey: c.sequential_hotkey.unwrap_or_else(|| "Alt+Shift+V".into()),
+            search_hotkey: c.search_hotkey.unwrap_or_else(|| "Alt+Shift+F".into()),
             sequential_mode: c.sequential_mode == Some(true),
             paste_method: c.paste_method.unwrap_or_else(|| "auto".into()),
             privacy: c.privacy == Some(true),
@@ -1443,6 +1452,14 @@ impl Settings {
         let aud = c.audio.clone().unwrap_or_default();
         RecordSettings {
             enabled: c.enabled != Some(false),
+            // 显式写 `hotkey: ""` = 不要热键；只有缺省才用默认值。
+            // 默认刻意避开浏览器：`Ctrl+Shift+R` 是强制刷新，`Ctrl+Alt+R` 基本没人占。
+            hotkey: c
+                .hotkey
+                .clone()
+                .unwrap_or_else(|| "Ctrl+Alt+R".into())
+                .trim()
+                .to_string(),
             format,
             bpp,
             fps,
@@ -1798,6 +1815,36 @@ mod tests {
         assert_eq!(d.provider, "github");
         assert_eq!(d.naming, "timestamp");
         assert_eq!(d.convert, "webp");
+    }
+
+    #[test]
+    fn record_hotkey_can_be_turned_off() {
+        // 没写过 → 默认值，且默认不撞浏览器的强制刷新
+        let plain = Settings {
+            capture: Some(CaptureCfg { record: Some(RecordCfg::default()), ..Default::default() }),
+            ..Default::default()
+        };
+        assert_eq!(plain.record().hotkey, "Ctrl+Alt+R");
+
+        // 显式写空串 → 关闭，绝不能回落到默认值
+        let off = Settings {
+            capture: Some(CaptureCfg {
+                record: Some(RecordCfg { hotkey: Some("  ".into()), ..Default::default() }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(off.record().hotkey, "", "清空热键必须保持关闭");
+
+        // 用户自定义保留
+        let custom = Settings {
+            capture: Some(CaptureCfg {
+                record: Some(RecordCfg { hotkey: Some(" Alt+Shift+R ".into()), ..Default::default() }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(custom.record().hotkey, "Alt+Shift+R");
     }
 
     #[test]

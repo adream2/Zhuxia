@@ -103,11 +103,28 @@ function pageClipboard() {
   /* 交互 */
   frag.append(h("h2", "", "交互"));
   const c2 = h("div", "card");
-  c2.append(row("主界面热键", "默认 Alt+C；点面板外或 Esc 关闭", textInput(v.hotkey, "Alt+C", (x) => cpatch({ hotkey: x }))));
-  c2.append(row("纯文本粘贴热键", "不开面板，直接把最新一条粘到当前窗口；留空关闭",
-    textInput(v.plainPasteHotkey, "留空 = 关闭", (x) => cpatch({ plainPasteHotkey: x }))));
-  c2.append(row("顺序粘贴热键", "复制多条后依次粘贴", textInput(v.sequentialHotkey, "Alt+V", (x) => cpatch({ sequentialHotkey: x }))));
-  c2.append(row("搜索热键", "打开面板并聚焦搜索框", textInput(v.searchHotkey, "Alt+F", (x) => cpatch({ searchHotkey: x }))));
+  // 每条热键都能单独关：文本框上方的小开关关掉即保存空串。
+  // 状态（实际注册 / 失败原因 / 撞车提醒）来自常驻进程写的 hotkeys.clipboard.json。
+  const hkRow = (i, label, hint, def, key, value) => {
+    const st = (v.hotkeys || [])[i] || {};
+    const off = !(value || "").trim();
+    const warn = st.warning ? "。⚠ " + st.warning : "";
+    // 模块整个关掉时热键线程根本没起，状态文件可能还是上次留下的——不能照着它
+    // 说"已生效"。这种情况只信配置值。
+    const state = !v.enabled
+      ? "剪贴板模块已关闭，热键不注册" + warn
+      : (off || st.off)
+        ? "已关闭，不占用该按键" + warn
+        : st.error
+          ? st.error + (st.active ? "，实际 " + st.active : "")
+          : (st.active ? "已生效：" + st.active : "等待常驻进程注册") + warn;
+    c2.append(row(label, hint + "。" + state,
+      hkInput(value, def, (x) => cpatch({ [key]: x }))));
+  };
+  hkRow(0, "主界面热键", "打开剪贴板面板；点面板外或 Esc 关闭", "Alt+C", "hotkey", v.hotkey);
+  hkRow(1, "纯文本粘贴热键", "不开面板，直接把最新一条粘到当前窗口", "Alt+Shift+P", "plainPasteHotkey", v.plainPasteHotkey);
+  hkRow(2, "顺序粘贴热键", "复制多条后依次粘贴", "Alt+Shift+V", "sequentialHotkey", v.sequentialHotkey);
+  hkRow(3, "搜索热键", "打开面板并聚焦搜索框", "Alt+Shift+F", "searchHotkey", v.searchHotkey);
   c2.append(row("粘贴方式", "auto 按目标程序自动选键",
     seg([["auto", "自动"], ["ctrl_v", "Ctrl+V"], ["shift_insert", "Shift+Insert"], ["ctrl_shift_v", "Ctrl+Shift+V"]],
       v.pasteMethod, (x) => cpatch({ pasteMethod: x }))));

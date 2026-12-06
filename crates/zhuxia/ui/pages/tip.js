@@ -95,8 +95,15 @@ function pageTip() {
 
   c3.append(row("字号", "逻辑像素，按 DPI 缩放（9–32）", fs, off));
 
-  c3.append(row("呼出热键", "随时按一下检查当前状态；留空 = 不注册。至少要带一个修饰键",
-    textInput(v.hotkey, "Ctrl+Alt+I", (x) => tpatch({ hotkey: x })), off));
+  const hkOff = !(v.hotkey || "").trim();
+  const hkHint = hkOff
+    ? "已关闭；随时可以重新打开，至少要带一个修饰键"
+    : (v.hotkeyError
+      ? v.hotkeyError + (v.hotkeyActive ? "，实际 " + v.hotkeyActive : "")
+      : (v.hotkeyActive ? "已生效：" + v.hotkeyActive : "等待常驻进程注册；至少要带一个修饰键"))
+      + (v.hotkeyWarning ? "。⚠ " + v.hotkeyWarning : "");
+  c3.append(row("呼出热键", "随时按一下检查当前状态。" + hkHint,
+    hkInput(v.hotkey, "Ctrl+Alt+I", (x) => tpatch({ hotkey: x })), off));
 
   const test = h("button", "btn primary", "立即显示一次");
   test.onclick = async () => {

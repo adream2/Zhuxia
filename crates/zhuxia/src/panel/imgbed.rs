@@ -37,6 +37,7 @@ pub(crate) fn imgbed_view() -> Value {
         "hotkeyActive": hk_active,
         "hotkeyWanted": hk_wanted,
         "hotkeyError": hk_err,
+        "hotkeyWarning": zx_core::hotkey::conflict_hint(&c.hotkey).unwrap_or(""),
         "proxy": c.proxy,
         "alive": taskmon::runtime::instance_alive(),
         "history": imgbed::history_count(),

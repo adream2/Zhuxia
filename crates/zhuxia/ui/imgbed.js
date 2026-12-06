@@ -895,9 +895,15 @@ function renderSettings() {
   BODY.append(h("h2", "", "入口与网络"));
   const c4 = h("div", "card");
   c4.append(row("启用图床", "关掉后截图不显示上传按钮、热键不注册", switchCtl(S.enabled, (v) => setParam({ enabled: v }))));
-  c4.append(row("上传剪贴板热键", "留空 = 不注册；被占用时自动降级",
-    textInput(S.hotkey, "Ctrl+Shift+U", (v) => setParam({ hotkey: v })),
-    h("div", "hint", S.hotkeyError ? `${S.hotkeyWanted}：${S.hotkeyError}（实际 ${S.hotkeyActive || "无"}）` : (S.hotkeyActive ? "已生效：" + S.hotkeyActive : "未注册"))));
+  c4.append(row("上传剪贴板热键", "留空 = 关闭，不占用任何按键",
+    hkInput(S.hotkey, "Ctrl+Shift+U", (v) => setParam({ hotkey: v })),
+    h("div", "hint", (!S.enabled
+      // 模块关掉时热键线程不注册，状态文件里的东西不能当成"已生效"
+      ? "图床模块已关闭，热键不注册"
+      : S.hotkeyError
+        ? `${S.hotkeyWanted || S.hotkey}：${S.hotkeyError}（实际 ${S.hotkeyActive || "无"}）`
+        : (S.hotkeyActive ? "已生效：" + S.hotkeyActive : "未注册"))
+      + (S.hotkeyWarning ? "。⚠ " + S.hotkeyWarning : ""))));
   c4.append(row("HTTP 代理", "例如 http://127.0.0.1:7890；留空跟随系统；不支持 SOCKS5",
     textInput(S.proxy, "（留空）", (v) => setParam({ proxy: v }))));
   BODY.append(c4);

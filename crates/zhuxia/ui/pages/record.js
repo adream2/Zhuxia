@@ -42,11 +42,24 @@ function pageRecord() {
   const frag = document.createDocumentFragment();
   frag.append(h("h1", "", "录屏工具"));
   frag.append(h("p", "sub",
-    "框选一块区域录下来。两种产出：视频（MP4，帧率高、能录长、可带声音）和 GIF（体积小、能直接贴，无声音）。选区复用截图的框选，Ctrl+Shift+R 框完就开录。"));
+    "框选一块区域录下来。两种产出：视频（MP4，帧率高、能录长、可带声音）和 GIF（体积小、能直接贴，无声音）。选区复用截图的框选，按录屏热键框完就开录（默认 Ctrl+Alt+R，可改也可关）。"));
 
   const c0 = h("div", "card");
-  c0.append(row("启用录屏", "关闭后 Ctrl+Shift+R 与工具条按钮都不工作",
+  c0.append(row("启用录屏", "关闭后热键与截图工具条里的录屏入口都不工作",
     sw(v.enabled, (x) => rpatch({ enabled: x }))));
+
+  // 热键可以单独关闭：不想让它抢占按键时，功能本身还能从工具条进。
+  const hkOff = !(v.hotkey || "").trim();
+  const hkWarn = v.hotkeyWarning ? "。⚠ " + v.hotkeyWarning : "";
+  const hkHint = !v.enabled
+    ? "录屏模块已关闭，热键不注册" + hkWarn
+    : hkOff
+      ? "已关闭：不占用任何全局按键，仍可从截图工具条进录屏" + hkWarn
+      : v.hotkeyError
+        ? v.hotkeyError + (v.hotkeyActive ? "，已改用 " + v.hotkeyActive : "（录屏热键当前不可用）")
+        : (v.hotkeyActive ? "已生效：" + v.hotkeyActive : "等待常驻进程注册") + hkWarn;
+  c0.append(row("录屏热键", hkHint,
+    hkInput(v.hotkey, "Ctrl+Alt+R", (x) => rpatch({ hotkey: x }))));
   c0.append(row("产出格式",
     isVideo ? "MP4 / H.264，无限时长、能后期剪辑；文件较大" : "GIF，256 色、体积小；适合 3~30 秒的片段",
     seg([["video", "录屏（视频）"], ["gif", "录 GIF"]], v.format || "video",
@@ -160,7 +173,9 @@ function pageRecord() {
   openBtn.onclick = () => inv("record_open_dir");
   c3.append(row("保存位置", "和截图同一个目录：" + (c.saveDir || "图片\\Zhuxia"), null, false, openBtn));
   c3.append(row("开始录制",
-    "Ctrl+Shift+R 框选即录；录制中再按一次停止；控制条上可暂停/丢弃",
+    hkOff
+      ? "热键已关闭：从截图工具条点「录屏」进入；录制中可在控制条上暂停/丢弃"
+      : v.hotkey.trim() + " 框选即录；录制中再按一次停止；控制条上可暂停/丢弃",
     h("span", "val", isVideo ? "MP4" : "GIF")));
   frag.append(c3);
 

@@ -875,7 +875,15 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                 zx_ui::menu::Item::new(CMD_FINISH as u32, "停止并保存"),
                 zx_ui::menu::Item::sep(),
                 zx_ui::menu::Item::new(CMD_DISCARD as u32, "丢弃这段"),
-                zx_ui::menu::Item::new(CMD_HIDE as u32, "隐藏控制条（Ctrl+Shift+R 停止）"),
+                zx_ui::menu::Item::new(CMD_HIDE as u32, {
+                    // 热键可配也可能关着，菜单文案不能写死
+                    let hk = crate::cfg().record.hotkey;
+                    if hk.trim().is_empty() {
+                        "隐藏控制条".to_string()
+                    } else {
+                        format!("隐藏控制条（{hk} 停止）")
+                    }
+                }),
             ];
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);

@@ -352,7 +352,7 @@ pub fn begin_with(mode: Mode) -> bool {
     }
     // 录制期间不弹截图覆盖层：开了也会被自己的录制拍进去
     if record::is_active() {
-        zx_core::log::warn("正在录屏，先结束录制再截图（Ctrl+Shift+R 停止）");
+        zx_core::log::warn("正在录屏，先结束录制再截图（可用录屏热键或控制条停止）");
         return false;
     }
     let hidden = pin::hide_all();

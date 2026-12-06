@@ -72,6 +72,21 @@ function textInput(value, placeholder, onCommit) {
   return i;
 }
 
+// 全局热键输入：文本框 + 开关。
+//
+// 开关关掉 = 写空串，这是**唯一**的"关闭"表示——不要另加一个 enabled 字段，
+// 否则"文本框里有值但开关是关的"这种自相矛盾的状态迟早出现，两边还会打架。
+// 重新打开时回填 placeholder（也就是该热键的默认值）。
+function hkInput(value, placeholder, onCommit) {
+  const box = h("div", "hkctl");
+  const i = textInput(value, placeholder, onCommit);
+  i.style.minWidth = "180px";
+  box.append(i, sw(!!(value || "").trim(), (next) => {
+    onCommit(next ? (placeholder || "") : "");
+  }));
+  return box;
+}
+
 // 多选小标签：ICO 规格这类“勾几个”的控件（至少保留一个）
 function chips(options, selected, onChange) {
   const box = h("div", "chips");
