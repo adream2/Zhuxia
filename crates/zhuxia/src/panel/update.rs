@@ -329,15 +329,42 @@ pub(crate) fn update_install() -> Value {
     let Ok(target) = std::env::current_exe() else {
         return fail_view("install", "取当前程序路径失败");
     };
-    if let Err(e) = crate::updater::spawn_applier(&target, &staged) {
-        return fail_view("install", e);
-    }
+    let mut applier = match crate::updater::spawn_applier(&target, &staged) {
+        Ok(child) => child,
+        Err(e) => return fail_view("install", e),
+    };
 
     with(|s| s.phase = "installing".into());
     // 先把响应送回前端再退出：立刻 process::exit 会让 invoke 挂起，
     // 用户看到的是"点了没反应"，正好是这次要消灭的体验。
-    std::thread::spawn(|| {
-        std::thread::sleep(std::time::Duration::from_millis(700));
+    std::thread::spawn(move || {
+        // 安装器醒来的第一件事是校验路径（目标名、staging 位置）。校验不过它会当场非 0
+        // 退出——**这种时候绝不能顺手把面板关掉**，否则用户看到的就是"确认后程序直接
+        // 消失，版本没变、旧版本也没了"。这里先确认它还活着，再走退出流程。
+        std::thread::sleep(std::time::Duration::from_millis(800));
+        // 安装器还在跑 = 正常路径；也可能它已经把活干完自己退了（那时 success）。
+        if let Ok(Some(st)) = applier.try_wait() {
+            if !st.success() {
+                let code = st
+                    .code()
+                    .map(|c| format!("退出码 {c}"))
+                    .unwrap_or_else(|| "无退出码".into());
+                zx_core::log::warn(format!("安装器提前退出（{code}），已取消退出并保留面板"));
+                with(|s| {
+                    s.phase = "failed".into();
+                    s.failed_at = "install".into();
+                    s.error = format!(
+                        "安装器启动后立即退出（{code}），没有执行替换。原因见程序目录下 update/apply.log；\
+                         驻匣旧版本仍在运行，可重试（重试会重新下载安装包）"
+                    );
+                    s.stage.clear();
+                    s.staged = None;
+                    s.staged_sha.clear();
+                });
+                return;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
         taskmon::runtime::broadcast_quit();
         std::thread::sleep(std::time::Duration::from_millis(1200));
         std::process::exit(0);

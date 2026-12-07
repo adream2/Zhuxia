@@ -18,7 +18,10 @@ function updSig(s) {
 }
 
 function updBusy(s) {
-  return !!s && (s.phase === "checking" || s.phase === "downloading" || s.phase === "preparing");
+  // installing 也要继续轮询：安装器被拒时后端会把状态改回 failed 并保住面板，
+  // 不轮询的话界面会一直停在"正在退出并安装…"，用户看不到真实原因。
+  return !!s && (s.phase === "checking" || s.phase === "downloading"
+    || s.phase === "preparing" || s.phase === "installing");
 }
 
 /* 轮询：只在"有活干"的时候跑；停下来就不会每 400ms 打一次 IPC。 */
@@ -173,6 +176,8 @@ function updPaint() {
     try { await inv("update_install"); } catch (_) { return; }
     UPD.phase = "installing";
     updPaint();
+    // 继续轮询：安装器可能当场失败，那时后端会退回 failed 并把错误摆出来
+    await updPoll();
   };
   const openPage = () => inv("open_url", { url: s.page });
 
