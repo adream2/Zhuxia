@@ -635,6 +635,16 @@ fn start_element_snapshot(active: bool) -> PendingElems {
     } else {
         Vec::new()
     };
+    // 连着截同一个窗口（改一下再截）时，上一轮的框先顶上：覆盖层首帧就带组件框，
+    // 不用盯着空白等 UIA 走完。后台那次采集照发不误，几百毫秒内把真结果换回来。
+    if !targets.is_empty() {
+        if let Some(old) = uielem::cached_snapshot(&targets, uielem::snap_ttl()) {
+            if let Ok(mut g) = slot.lock() {
+                *g = (*old).clone();
+            }
+            zx_core::log::info(format!("UIA 缓存命中：{} 个元素先顶上，后台照常刷新", old.len()));
+        }
+    }
     if !targets.is_empty() {
         zx_core::log::info(format!("UIA 目标窗口 {} 个", targets.len()));
     } else if active && crate::cfg().detect_window {
@@ -651,12 +661,30 @@ fn spawn_element_worker(p: &PendingElems, hwnd: HWND) {
     let out = Arc::clone(&p.slot);
     // HWND 不实现 Send，线程里只传 isize 再还原。
     let mine = hwnd.0 as isize;
+    // 边采边推：每推一次就整体换掉共享数组并让覆盖层重画一帧。用户不用等整棵树
+    // 走完才见到第一个框——大页面这一步能省掉 1 秒以上的空白期。
+    let sink_out = Arc::clone(&out);
+    let sink: uielem::PartialSink = Box::new(move |part: Vec<Element>| {
+        if let Ok(mut g) = sink_out.lock() {
+            *g = part;
+        }
+        let me = HWND(mine as *mut std::ffi::c_void);
+        unsafe { let _ = PostMessageW(me, WM_ELEMS_READY, WPARAM(0), LPARAM(0)); }
+    });
     let _ = std::thread::Builder::new()
         .name("zx-uia-snap".into())
         .spawn(move || {
-            let elems = uielem::snapshot_targets(&targets, std::time::Duration::from_millis(2500));
+            let t0 = std::time::Instant::now();
+            let elems = uielem::snapshot_stream(
+                &targets,
+                std::time::Duration::from_millis(2500),
+                sink,
+            );
+            let ms = t0.elapsed().as_millis();
             if !elems.is_empty() {
-                zx_core::log::info(format!("UI 元素快照 {} 个", elems.len()));
+                zx_core::log::info(format!("UI 元素快照 {} 个，{ms}ms", elems.len()));
+            } else {
+                zx_core::log::info(format!("UI 元素快照为空，{ms}ms"));
             }
             if let Ok(mut g) = out.lock() {
                 *g = elems;

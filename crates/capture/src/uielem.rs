@@ -21,7 +21,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT, TRUE};
@@ -45,9 +45,8 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetCursorPos, GetForegroundWindow, GetSystemMetrics,
-    IsChild, IsWindowVisible, WindowFromPoint, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN,
+    GetWindowRect, IsChild, IsWindowVisible, WindowFromPoint, SM_CXVIRTUALSCREEN,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
 
 /// 一次遍历的上限。浏览器一屏动辄 2000+ 节点，没有上限就会拖死 deadline。
@@ -412,11 +411,23 @@ fn screen_bounds() -> Rect {
 
 // ---------------------------------------------------------------- UIA 通道
 
+/// 采集过程中把"到目前为止的全部元素"推给调用方。
+///
+/// 语义是**累积快照**，不是增量：每次拿到的都是一份可以直接整体替换界面的全量列表
+/// （跨窗口也已经拼好、去重过）。所以调用方不需要自己合并，直接覆盖即可。
+pub type PartialSink = Box<dyn Fn(Vec<Element>) + Send>;
+
 enum Req {
     Probe { pt: POINT, deadline: Instant, reply: Sender<Option<Element>> },
     /// HWND 内部是裸指针，不实现 Send；跨线程一律传 `isize` 再还原。
     /// 一次采多个窗口：前台 + 光标下的 + 任务栏族（见 [`capture_targets`]）。
-    Snapshot { handles: Vec<isize>, budget: Duration, reply: Sender<Vec<Element>> },
+    Snapshot {
+        handles: Vec<isize>,
+        budget: Duration,
+        reply: Sender<Vec<Element>>,
+        /// 中途推送。给了就边采边推，界面不用等整棵树走完才有框。
+        sink: Option<PartialSink>,
+    },
     Path { pt: POINT, reply: Sender<Vec<Element>> },
 }
 
@@ -600,13 +611,17 @@ fn worker(rx: Receiver<Req>) {
                 let got = unsafe { path_uncached(&uia, pt) };
                 let _ = reply.send(got);
             }
-            Req::Snapshot { handles, budget, reply } => {
+            Req::Snapshot { handles, budget, reply, sink } => {
                 TRUNCATED.store(false, std::sync::atomic::Ordering::Relaxed);
                 let start = Instant::now();
                 let mut out: Vec<Element> = Vec::new();
                 // 每个窗口单独记一行账：采不到元素时，得知道是"没去采"还是"采了但是空的"。
                 let mut detail: Vec<String> = Vec::new();
                 let deadline = start + budget;
+                // 已经采完的窗口。中途推送要给的是"前面窗口的全量 + 当前窗口的部分"，
+                // 只推当前窗口的话，第二个窗口一开始就把第一个窗口的框全抹掉了。
+                let done: std::cell::RefCell<Vec<Element>> = std::cell::RefCell::new(Vec::new());
+                let mut last_push = start;
                 for h in &handles {
                     // 总体预算：一个卡死的程序不能把后面几个窗口的机会一起吃掉。
                     if start.elapsed() >= budget {
@@ -616,10 +631,28 @@ fn worker(rx: Receiver<Req>) {
                     let hwnd = HWND(*h as *mut std::ffi::c_void);
                     // 记下"正在遍历谁"：这条线程要是卡死，超时那一侧靠它把窗口拉黑
                     CURRENT.store(*h, Ordering::SeqCst);
-                    let got = unsafe { walk(&uia, hwnd, deadline) };
+                    let mut flush = |part: &[Element]| {
+                        let Some(s) = &sink else { return };
+                        let mut all = done.borrow().clone();
+                        all.extend_from_slice(part);
+                        dedupe_nested(&mut all);
+                        s(all);
+                    };
+                    let got = unsafe { walk(&uia, hwnd, deadline, &mut flush) };
                     CURRENT.store(0, Ordering::SeqCst);
                     detail.push(format!("{}→{}", unsafe { win_label(hwnd) }, got.len()));
+                    done.borrow_mut().extend(got.iter().cloned());
                     out.extend(got);
+                    // 窗口边界上也给一次：walk 内部按节点数节流，目标全是一堆小窗口时
+                    // （前台 + 任务栏 + 托盘溢出）单个窗口永远撞不到那个阈值。
+                    if sink.is_some() && last_push.elapsed() >= FLUSH_GAP && !out.is_empty() {
+                        last_push = Instant::now();
+                        let mut all = out.clone();
+                        dedupe_nested(&mut all);
+                        if let Some(s) = &sink {
+                            s(all);
+                        }
+                    }
                 }
                 zx_core::log::info(format!("UIA 各窗口：{}", detail.join(" · ")));
                 // 跨窗口再合一次：重叠的窗口（输入法候选框、置顶工具条）会给出同一块矩形
@@ -783,26 +816,123 @@ pub fn snapshot_capture(budget: Duration) -> Vec<Element> {
     snapshot_targets(&capture_targets(), budget)
 }
 
+// ══════════════ 快照缓存（连着截同一个窗口时的一帧兜底）══════════════
+
+/// 上一次成功的快照。给"截一张、看看、再截一张"这种最典型的用法用。
+///
+/// 覆盖层一出来就先把这份旧框画上，后台照常真采、采完替换。用户看到的是"一按就有框"，
+/// 而不是盯着一片空白等 UIA 走完 400ms。窗口在这期间真变了也不怕——后台那次采集
+/// 几百毫秒内一定回来，最坏是框错一帧就跳正。
+static LAST_SNAP: Mutex<Option<Snap>> = Mutex::new(None);
+
+/// 缓存有效期。
+///
+/// 给得长一点（十来秒）是有意的：这份数据只用来撑**首帧**，后台那次真采集几百毫秒内
+/// 一定回来把它换掉，所以"内容变了"最多错一帧。而用户的真实节奏是"截一张 → 粘到
+/// 文档里看看 → 再截一张"，间隔常在 5-10 秒——给 3 秒这个最常见的用法就直接 miss 了。
+const SNAP_TTL: Duration = Duration::from_secs(10);
+
+struct Snap {
+    key: u64,
+    at: Instant,
+    elems: Arc<Vec<Element>>,
+}
+
+/// 目标窗口的身份 = 句柄 + 每个窗口在屏上的矩形。
+///
+/// 光用句柄不够：窗口关掉再开，HWND 会被复用，位置也常一样——这里加矩形是为了挡掉
+/// "同一个句柄挪了地方"的情况；关掉重开且位置完全一致时，旧框本来也大概率还是对的。
+fn snap_key(handles: &[isize]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for hd in handles {
+        hd.hash(&mut h);
+        let mut r = RECT::default();
+        unsafe {
+            if GetWindowRect(HWND(*hd as *mut std::ffi::c_void), &mut r).is_ok() {
+                (r.left, r.top, r.right, r.bottom).hash(&mut h);
+            }
+        }
+    }
+    h.finish()
+}
+
+/// 取最近一次快照。`max_age` 内、且目标窗口没挪地方才算命中。
+///
+/// 拿到的可能是"过期但尚可"的数据——调用方应当把它当**首帧**渲染，同时照常发一次
+/// 真采集去替换它，不要因为命中缓存就跳过采集（内容变了的唯一兜底就是那次采集）。
+pub fn cached_snapshot(handles: &[isize], max_age: Duration) -> Option<Arc<Vec<Element>>> {
+    if handles.is_empty() {
+        return None;
+    }
+    let key = snap_key(handles);
+    let g = LAST_SNAP.lock().ok()?;
+    let s = g.as_ref()?;
+    if s.key == key && s.at.elapsed() <= max_age {
+        Some(Arc::clone(&s.elems))
+    } else {
+        None
+    }
+}
+
+/// 缓存命中用的默认时长，与内部 TTL 保持一致。
+pub const fn snap_ttl() -> Duration {
+    SNAP_TTL
+}
+
+fn remember_snapshot(handles: &[isize], elems: &[Element]) {
+    if elems.is_empty() {
+        return;
+    }
+    if let Ok(mut g) = LAST_SNAP.lock() {
+        *g = Some(Snap {
+            key: snap_key(handles),
+            at: Instant::now(),
+            elems: Arc::new(elems.to_vec()),
+        });
+    }
+}
+
 /// 采一组窗口。`budget` 是**总**预算，不是每个窗口的。
 pub fn snapshot_targets(handles: &[isize], budget: Duration) -> Vec<Element> {
+    collect(handles, budget, None)
+}
+
+/// 同 [`snapshot_targets`]，但采集过程中反复把"到目前为止的全部元素"推给 `sink`。
+///
+/// 截图覆盖层用这条：大窗口（浏览器整页 4000 节点）走完要几百毫秒到两秒，等全部
+/// 采完再画就是用户说的"等一会儿"。中途推出去，用户先能框住标题栏、按钮、列表，
+/// 剩下的框在后面几百毫秒里陆续补上。
+///
+/// 推的每一份都是**全量 + 已去重**的，调用方收到就整体替换，不要自己合并。
+pub fn snapshot_stream(handles: &[isize], budget: Duration, sink: PartialSink) -> Vec<Element> {
+    collect(handles, budget, Some(sink))
+}
+
+fn collect(handles: &[isize], budget: Duration, sink: Option<PartialSink>) -> Vec<Element> {
     if handles.is_empty() {
         return Vec::new();
     }
     // 卡死过的窗口直接跳过：同一个不响应 UIA 的程序不该每次都吃掉整份预算
-    let handles = keep_live(handles, &BLACKLIST.lock().map(|g| g.clone()).unwrap_or_default());
-    if handles.is_empty() {
+    let live = keep_live(handles, &BLACKLIST.lock().map(|g| g.clone()).unwrap_or_default());
+    if live.is_empty() {
         zx_core::log::info("UIA：目标窗口都在黑名单里（之前卡死过），本次跳过");
         return Vec::new();
     }
     let Some(tx) = ensure_tx() else { return Vec::new() };
     let (reply, done) = std::sync::mpsc::channel();
-    let req = Req::Snapshot { handles: handles.to_vec(), budget, reply };
+    let req = Req::Snapshot { handles: live, budget, reply, sink };
     if tx.send(req).is_err() {
         STUCK.store(true, Ordering::SeqCst);
         return Vec::new();
     }
     match done.recv_timeout(budget + Duration::from_millis(120)) {
-        Ok(v) => v,
+        Ok(v) => {
+            // 只有真采到东西才刷新缓存：空结果多半是"这个窗口没有 a11y"，
+            // 存进去只会让下一次命中一份没用的空白。
+            remember_snapshot(handles, &v);
+            v
+        }
         Err(_) => {
             let who = CURRENT.load(Ordering::SeqCst);
             STUCK.store(true, Ordering::SeqCst);
@@ -1066,7 +1196,19 @@ unsafe fn path_uncached(uia: &IUIAutomation, pt: POINT) -> Vec<Element> {
 ///
 /// 性能靠 `GetFirstChildElementBuildCache`：每个节点只一次跨进程调用，属性全在缓存里
 /// 本地读。整棵树封顶 `MAX_NODES`，够覆盖网页的可见结构。
-unsafe fn walk(uia: &IUIAutomation, hwnd: HWND, deadline: Instant) -> Vec<Element> {
+/// 中途推送的两个节流阀：至少走这么多节点、且距上次推送超过这么久才推一次。
+///
+/// 单靠节点数不够——BFS 前面几十个节点都是容器，推出去的是半屏框；单靠时间也不够——
+/// 慢窗口会推得又稀又晚。两个都满足才推，一次采集最多推五六次。
+const FLUSH_EVERY: usize = 96;
+const FLUSH_GAP: Duration = Duration::from_millis(110);
+
+unsafe fn walk(
+    uia: &IUIAutomation,
+    hwnd: HWND,
+    deadline: Instant,
+    flush: &mut dyn FnMut(&[Element]),
+) -> Vec<Element> {
     let Ok(walker) = uia.RawViewWalker() else {
         return Vec::new();
     };
@@ -1108,6 +1250,7 @@ unsafe fn walk(uia: &IUIAutomation, hwnd: HWND, deadline: Instant) -> Vec<Elemen
         std::collections::VecDeque::new();
     queue.push_back((root, 0));
     let mut visited = 0usize;
+    let mut last_flush = Instant::now();
 
     // 广度优先：先铺满上层，块状容器先到手；深度优先会被一条长列表吃光配额。
     while let Some((el, depth)) = queue.pop_front() {
@@ -1131,6 +1274,15 @@ unsafe fn walk(uia: &IUIAutomation, hwnd: HWND, deadline: Instant) -> Vec<Elemen
                 }
             }
             Err(r) => *why.entry(r).or_insert(0) += 1,
+        }
+        // 走到一定节点数就把"现有的框"先推出去：用户能先框住标题栏、按钮、列表，
+        // 而不是盯着一片空白等整棵树走完。去重要在这里自己做——推出去的每一份都要
+        // 能直接整体替换界面，不能把重叠的 Group 一起丢过去。
+        if visited.is_multiple_of(FLUSH_EVERY) && last_flush.elapsed() >= FLUSH_GAP && !out.is_empty() {
+            last_flush = Instant::now();
+            let mut part = out.clone();
+            dedupe_nested(&mut part);
+            flush(&part);
         }
         if depth >= MAX_DEPTH {
             continue;
